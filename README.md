@@ -1,6 +1,6 @@
 # mujina on the Avalon Q
 
-> ## ⚠️ VERY ALPHA — THIS CAN PERMANENTLY BRICK YOUR MINER ⚠️
+> ## ⚠️ VERY ALPHA — THIS CAN BRICK YOUR MINER ⚠️
 >
 > This is **highly experimental, early-alpha** firmware built by reverse
 > engineering. Flashing it replaces the stock firmware on **both** cores of the

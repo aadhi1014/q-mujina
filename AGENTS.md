@@ -1,6 +1,6 @@
 # AGENTS.md — Avalon Q mujina: compile, make the image, and flash
 
-> **⚠️ VERY ALPHA — CAN PERMANENTLY BRICK YOUR MINER, WITH NO WAY BACK TO STOCK.**
+> **⚠️ VERY ALPHA — CAN BRICK YOUR MINER, WITH NO WAY BACK TO STOCK.**
 > This is early, reverse-engineered firmware. Flashing replaces the stock firmware
 > on both K230 cores and may brick the device. This repo does **not** provide
 > Canaan's stock firmware and there is **no supported way to restore it** — assume
