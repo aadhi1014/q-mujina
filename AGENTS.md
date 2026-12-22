@@ -1,5 +1,12 @@
 # AGENTS.md — Avalon Q mujina: compile, make the image, and flash
 
+> **⚠️ VERY ALPHA — CAN PERMANENTLY BRICK YOUR MINER, WITH NO WAY BACK TO STOCK.**
+> This is early, reverse-engineered firmware. Flashing replaces the stock firmware
+> on both K230 cores and may brick the device. This repo does **not** provide
+> Canaan's stock firmware and there is **no supported way to restore it** — assume
+> a flash is irreversible. No warranty. Only flash a Q you own and are prepared to
+> lose. See the README for the full warning.
+
 This is the operational guide for the **Avalon Q** port of mujina: how to build
 the two binaries, pack them into a firmware image, and flash it onto a Q. It is
 written so a fresh agent (or a human) can reproduce a working, mining build from

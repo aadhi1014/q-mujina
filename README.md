@@ -1,5 +1,22 @@
 # mujina on the Avalon Q
 
+> ## ⚠️ VERY ALPHA — THIS CAN PERMANENTLY BRICK YOUR MINER ⚠️
+>
+> This is **highly experimental, early-alpha** firmware built by reverse
+> engineering. Flashing it replaces the stock firmware on **both** cores of the
+> K230 and **there is a real chance it bricks your device.**
+>
+> - **No way back to stock.** This project does **not** ship Canaan's stock
+>   firmware, and there is **no supported path to restore it.** Once you flash
+>   mujina you should assume you **cannot** return the Q to its factory state.
+> - **No warranty of any kind.** It may fail to boot, fail to mine, overheat,
+>   damage hardware, or stop working after an update. You accept all risk.
+> - **Only flash a Q you own and are fully prepared to lose.** Do not flash a
+>   miner you depend on, one under warranty, or one you cannot afford to brick.
+>
+> By flashing anything from this repository you accept that it may destroy your
+> device and that recovery may be impossible.
+
 Open-source Bitcoin mining firmware for the **Avalon Q** (Canaan K230 SoC,
 160 × A3197S ASICs).
 
