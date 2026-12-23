@@ -102,7 +102,7 @@ impl From<&[u8; 4]> for GeneralPurposeBits {
 #[derive(Debug, thiserror::Error)]
 pub enum VersionTemplateError {
     #[error(
-        "Base version 0x{base_value:08x} has general purpose bits set in positions 13-28: {gp_bits:02x?}"
+        "Base version 0x{base_value:08x} has rollable general purpose bits set (inside mask): {gp_bits:02x?}"
     )]
     BaseHasGeneralPurposeBits { base_value: u32, gp_bits: [u8; 2] },
 
@@ -118,7 +118,7 @@ pub enum VersionTemplateError {
 /// the `mining.configure` response.
 #[derive(Debug, Clone)]
 pub struct VersionTemplate {
-    /// Base block version (must have bits 13-28 clear)
+    /// Base block version (must have bits inside `gp_bits_mask` clear)
     base: Version,
 
     /// Mask indicating which GP bits (13-28) may be rolled
@@ -128,22 +128,32 @@ pub struct VersionTemplate {
 impl VersionTemplate {
     /// Create with validation that base doesn't conflict with mask.
     ///
+    /// Bits in positions 13-28 outside `gp_bits_mask` are fixed by the
+    /// upstream and kept unchanged.
+    ///
     /// # Errors
     ///
-    /// Returns `BaseHasGeneralPurposeBits` if the base version has any bits
-    /// set in positions 13-28, since those bits are replaced by rolling.
+    /// Returns `BaseHasGeneralPurposeBits` if the base version sets any bit
+    /// inside `gp_bits_mask`, since rolling replaces those bits.
     pub fn new(
         base: Version,
         gp_bits_mask: GeneralPurposeBits,
     ) -> Result<Self, VersionTemplateError> {
-        // Extract bits 13-28 from base
+        // Extract bits 13-28 from base.
         let base_u32 = base.to_consensus() as u32;
-        let gp_region = (base_u32 >> 13) & 0xffff;
+        let gp_region = ((base_u32 >> 13) & 0xffff) as u16;
 
-        if gp_region != 0 {
+        // BIP310: an upstream may fix some bits in positions 13-28 of the base
+        // version and grant a narrower (or empty) rolling mask. Reject only the
+        // base bits that fall *inside* the rolling mask (rolling would overwrite
+        // them); bits fixed outside the mask are legal and kept unchanged.
+        let mask_u16 = u16::from_be_bytes(*gp_bits_mask.as_bytes());
+        let conflict = gp_region & mask_u16;
+
+        if conflict != 0 {
             return Err(VersionTemplateError::BaseHasGeneralPurposeBits {
                 base_value: base_u32,
-                gp_bits: [(gp_region >> 8) as u8, gp_region as u8],
+                gp_bits: conflict.to_be_bytes(),
             });
         }
 
@@ -181,6 +191,7 @@ impl VersionTemplate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::job_source::test_blocks::block_881423;
 
     #[test]
     fn test_version_template_rejects_conflicting_base() {
@@ -211,6 +222,52 @@ mod tests {
         assert!(result.is_ok());
         let template = result.unwrap();
         assert_eq!(template.base(), clean_base);
+    }
+
+    #[test]
+    fn test_version_template_accepts_base_bits_outside_mask() {
+        const MASK: u32 = 0x0000_e000;
+        let target_version = *block_881423::VERSION;
+        let base = Version::from_consensus(target_version.to_consensus() & !(MASK as i32));
+        let mask = GeneralPurposeBits::from(&MASK.to_be_bytes());
+        let template = VersionTemplate::new(base, mask).expect("bits outside the mask are allowed");
+
+        // Winning GP bits = the target's GP region constrained to the rolling mask.
+        let target_gp = ((target_version.to_consensus() as u32) >> 13) & 0xffff;
+        let mask_u16 = u16::from_be_bytes(*mask.as_bytes()) as u32;
+        let winning_bits = GeneralPurposeBits::new(((target_gp & mask_u16) as u16).to_be_bytes());
+        let rolled = template.apply_gp_bits(&winning_bits).unwrap();
+        assert_eq!(rolled, target_version);
+    }
+
+    #[test]
+    fn test_version_template_accepts_gp_bits_when_rolling_disabled() {
+        let base = *block_881423::VERSION;
+        let template = VersionTemplate::new(base, GeneralPurposeBits::none())
+            .expect("disabled rolling accepts fixed GP bits");
+        assert_eq!(template.base(), base);
+    }
+
+    #[test]
+    fn test_version_template_rejects_base_bits_inside_mask() {
+        const MASK: u32 = 0x0000_e000;
+        let version = *block_881423::VERSION;
+        let mask = GeneralPurposeBits::from(&MASK.to_be_bytes());
+        let version_gp = ((version.to_consensus() as u32) >> 13) & 0xffff;
+        let mask_u16 = u16::from_be_bytes(*mask.as_bytes()) as u32;
+        let expected_conflict = ((version_gp & mask_u16) as u16).to_be_bytes();
+        assert_ne!(expected_conflict, [0u8, 0u8]);
+
+        match VersionTemplate::new(version, mask) {
+            Err(VersionTemplateError::BaseHasGeneralPurposeBits {
+                base_value,
+                gp_bits,
+            }) => {
+                assert_eq!(base_value, version.to_consensus() as u32);
+                assert_eq!(gp_bits, expected_conflict);
+            }
+            other => panic!("Expected BaseHasGeneralPurposeBits error, got {other:?}"),
+        }
     }
 
     #[test]

@@ -437,7 +437,8 @@ impl Scheduler {
             self.remove_tasks_where(share_channels, |e| e.source_id == source_id);
         }
 
-        // Split the EN2 range evenly across the currently-eligible threads.
+        // Split the EN2 range evenly across eligible threads, capping at the
+        // range capacity so excess threads remain idle rather than panicking.
         //
         // TODO: A thread that becomes eligible later is handed the full EN2
         // range on its first report, overlapping these slices until the next
@@ -447,9 +448,36 @@ impl Scheduler {
             debug!(source = %source_name, "No eligible threads yet, job cached for later");
             return;
         }
-        let en2_slices = full_en2_range
-            .split(eligible.len())
-            .expect("Failed to split EN2 range among threads");
+        // EN2-space capacity (number of values). `Extranonce2Range::len()`
+        // saturates at u64::MAX for the full range.
+        let en2_values = full_en2_range.len();
+        let eligible_count = eligible.len();
+        let usable_count = usize::try_from(en2_values)
+            .map(|v| v.min(eligible_count))
+            .unwrap_or(eligible_count);
+
+        if usable_count < eligible_count {
+            let idle_count = eligible_count - usable_count;
+            warn!(
+                source = %source_name,
+                eligible_threads = eligible_count,
+                en2_values,
+                assigned_threads = usable_count,
+                idle_threads = idle_count,
+                "Extranonce space smaller than eligible thread count; \
+                 leaving excess threads idle"
+            );
+        }
+
+        let Some(en2_slices) = full_en2_range.split(usable_count) else {
+            error!(
+                source = %source_name,
+                usable_threads = usable_count,
+                en2_values,
+                "Failed to split EN2 range"
+            );
+            return;
+        };
 
         for (thread_id, en2_range) in eligible.into_iter().zip(en2_slices) {
             let starting_en2 = en2_range.iter().next();

@@ -230,6 +230,20 @@ impl StratumV1Source {
         let share_difficulty = state.share_difficulty.unwrap_or(Difficulty::from(1));
         let share_target = share_difficulty.to_target();
 
+        let merkle_root_template = MerkleRootTemplate {
+            coinbase1: job.coinbase1,
+            extranonce1: state.extranonce1.clone(),
+            extranonce2_range,
+            coinbase2: job.coinbase2,
+            merkle_branches: job.merkle_branches,
+        };
+
+        // Probe merkle root computation so a job with an unparseable coinbase
+        // is dropped here instead of stalling hash threads.
+        merkle_root_template
+            .compute_merkle_root(&merkle_root_template.extranonce2_range.iter().current())
+            .map_err(|e| anyhow::anyhow!("job coinbase does not parse: {e}"))?;
+
         Ok(JobTemplate {
             id: job.job_id,
             prev_blockhash: job.prev_hash,
@@ -237,13 +251,7 @@ impl StratumV1Source {
             bits: job.nbits,
             share_target,
             time: job.ntime,
-            merkle_root: MerkleRootKind::Computed(MerkleRootTemplate {
-                coinbase1: job.coinbase1,
-                extranonce1: state.extranonce1.clone(),
-                extranonce2_range,
-                coinbase2: job.coinbase2,
-                merkle_branches: job.merkle_branches,
-            }),
+            merkle_root: MerkleRootKind::Computed(merkle_root_template),
         })
     }
 
@@ -304,7 +312,15 @@ impl StratumV1Source {
                 debug!(job_id = %job.job_id, clean_jobs = job.clean_jobs, "Received job from pool");
 
                 let clean_jobs = job.clean_jobs;
-                let template = self.job_to_template(job)?;
+                let template = match self.job_to_template(job) {
+                    Ok(template) => template,
+                    Err(e) => {
+                        if clean_jobs {
+                            self.event_tx.send(SourceEvent::ClearJobs).await?;
+                        }
+                        return Err(e);
+                    }
+                };
                 let event = if clean_jobs {
                     SourceEvent::ReplaceJob(template)
                 } else {
@@ -729,6 +745,24 @@ mod tests {
     };
     use bitcoin::block::Version;
     use serde_json::json;
+    use crate::job_source::test_blocks::block_881423;
+
+    /// A Stratum coinbase1 hex that actually deserializes. job_to_template()
+    /// now probes compute_merkle_root(), which deserializes the assembled
+    /// coinbase (coinbase1 + extranonce1 + extranonce2 + coinbase2) through
+    /// rust-bitcoin, so test jobs need a parseable coinbase, not dummy bytes.
+    /// block 881,423 is captured with en1=4/en2=4; for a shorter extranonce1 we
+    /// fold the leading extranonce1 bytes into coinbase1 so the byte layout (and
+    /// the scriptSig length) is unchanged and the transaction still parses.
+    /// All call sites here use en2=4, matching the capture.
+    fn parseable_coinbase1(en1_len: usize) -> String {
+        let mut c1 = block_881423::coinbase1_bytes().to_vec();
+        c1.extend_from_slice(&block_881423::extranonce1_bytes()[..4 - en1_len]);
+        hex::encode(c1)
+    }
+    fn parseable_coinbase2() -> String {
+        hex::encode(block_881423::coinbase2_bytes())
+    }
 
     /// Connector that panics if called. For tests that never reach connect().
     struct NeverConnector;
@@ -892,8 +926,8 @@ mod tests {
         let params = json!([
             "jobid",
             "0000000000000000000000000000000000000000000000000000000000000000",
-            "aa",
-            "bb",
+            parseable_coinbase1(4),
+            parseable_coinbase2(),
             [],
             "20000000",
             "1d00ffff",
@@ -927,8 +961,8 @@ mod tests {
         let params = json!([
             "jobid",
             "0000000000000000000000000000000000000000000000000000000000000000",
-            "aa",
-            "bb",
+            parseable_coinbase1(4),
+            parseable_coinbase2(),
             [],
             "20000000",
             "1d00ffff",
@@ -945,6 +979,38 @@ mod tests {
             share_difficulty_float < 2.0,
             "Default difficulty should be ~1, got {}",
             share_difficulty_float
+        );
+    }
+
+    #[test]
+    fn test_job_to_template_rejects_unparseable_coinbase() {
+        let extranonce1 = hex::decode(STRATUM_EXTRANONCE1).unwrap();
+        let source = source_with_state(
+            extranonce1,
+            STRATUM_EXTRANONCE2_SIZE,
+            Some(POOL_SHARE_DIFFICULTY_INT),
+            Some(VERSION_MASK),
+        );
+
+        let params = json!([
+            "bad-coinbase",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "aa",
+            "bb",
+            [],
+            "20000000",
+            "1d00ffff",
+            "5a5a5a5a",
+            true
+        ]);
+
+        let job = JobNotification::from_stratum_params(params.as_array().unwrap()).unwrap();
+        let err = source
+            .job_to_template(job)
+            .expect_err("unparseable coinbase must be rejected");
+        assert!(
+            err.to_string().contains("coinbase"),
+            "expected coinbase error, got: {err}"
         );
     }
 
@@ -1556,8 +1622,8 @@ mod tests {
             json!([
                 job_id,
                 "0000000000000000000000000000000000000000000000000000000000000000",
-                "aa",
-                "bb",
+                parseable_coinbase1(2),
+                parseable_coinbase2(),
                 [],
                 "20000000",
                 "1d00ffff",
@@ -1723,8 +1789,48 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn fatal_error_stops_retrying() {
+    async fn authorization_failure_retries() {
         let (source, _event_rx, command_tx, mock_tx, _shutdown) = source_with_mock_transports();
+
+        let (transport1, mut handle1) = MockTransport::pair();
+        let (transport2, mut handle2) = MockTransport::pair();
+        mock_tx.send(transport1).await.unwrap();
+        mock_tx.send(transport2).await.unwrap();
+
+        let source_handle = tokio::spawn(source.run());
+
+        command_tx
+            .send(SourceCommand::UpdateHashRate(HashRate::from_gigahashes(
+                500.0,
+            )))
+            .await
+            .unwrap();
+
+        do_configure_and_subscribe(&mut handle1).await;
+
+        // mining.authorize -- rejected. Not fatal: the source backs off
+        // and tries again instead of exiting.
+        let msg = handle1.recv().await;
+        handle1.send(JsonRpcMessage::Response {
+            id: msg.id().unwrap(),
+            result: Some(json!(false)),
+            error: None,
+        });
+
+        // Advance past the backoff; a second connection must arrive.
+        // The timeout turns "no retry" into a clean test failure
+        // instead of a hang.
+        time::advance(Duration::from_secs(2)).await;
+        time::timeout(Duration::from_secs(5), do_handshake(&mut handle2))
+            .await
+            .expect("source must reconnect after an authorization failure");
+
+        drop(source_handle);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unparseable_coinbase_job_is_dropped() {
+        let (source, mut event_rx, command_tx, mock_tx, shutdown) = source_with_mock_transports();
 
         let (transport, mut handle) = MockTransport::pair();
         mock_tx.send(transport).await.unwrap();
@@ -1738,19 +1844,55 @@ mod tests {
             .await
             .unwrap();
 
-        do_configure_and_subscribe(&mut handle).await;
+        do_handshake(&mut handle).await;
 
-        // mining.authorize -- reject
-        let msg = handle.recv().await;
-        handle.send(JsonRpcMessage::Response {
-            id: msg.id().unwrap(),
-            result: Some(json!(false)),
-            error: None,
-        });
+        // A bad job with clean_jobs = true must still invalidate stale work
+        // via ClearJobs, then drop the bad job without forwarding it.
+        handle.send(JsonRpcMessage::notification(
+            "mining.notify",
+            json!([
+                "bad-clean-job",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "aa",
+                "bb",
+                [],
+                "20000000",
+                "1d00ffff",
+                "5a5a5a5a",
+                true
+            ]),
+        ));
+        // A bad job with clean_jobs = false must be dropped without clearing.
+        handle.send(JsonRpcMessage::notification(
+            "mining.notify",
+            json!([
+                "bad-update-job",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "aa",
+                "bb",
+                [],
+                "20000000",
+                "1d00ffff",
+                "5a5a5a5a",
+                false
+            ]),
+        ));
+        handle.send(job_notification("good-job"));
 
-        // Source should return Err (fatal, no reconnect).
-        let result = source_handle.await.unwrap();
-        assert!(result.is_err(), "expected fatal error, got Ok");
+        let first = event_rx.recv().await.unwrap();
+        assert!(
+            matches!(first, SourceEvent::ClearJobs),
+            "expected ClearJobs for failed clean_jobs notify, got {first:?}",
+        );
+
+        let second = event_rx.recv().await.unwrap();
+        assert!(
+            matches!(second, SourceEvent::ReplaceJob(ref t) if t.id == "good-job"),
+            "expected bad jobs to be dropped and good-job forwarded, got {second:?}",
+        );
+
+        shutdown.cancel();
+        source_handle.await.unwrap().unwrap();
     }
 
     #[tokio::test(start_paused = true)]

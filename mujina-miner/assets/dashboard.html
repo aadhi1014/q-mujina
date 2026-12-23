@@ -468,8 +468,13 @@
       <input type="number" id="tuneFreq" min="100" max="500" step="1" value="338">
     </div>
     <div class="row">
-      <label for="tuneVolt">Core Voltage <small style="color:var(--dim)">mV</small></label>
+      <label for="tuneVolt" id="tuneVoltLabel">Core Voltage <small style="color:var(--dim)">mV</small></label>
       <input type="number" id="tuneVolt" min="3300" max="3800" step="1" value="3704">
+      <small id="tuneVoltNote" style="color:var(--dim);display:none;margin-top:4px">Raw DC-DC setpoint (~3392&ndash;3704), <b>not</b> a core voltage in mV. The Avalon Q runs one shared ~24&nbsp;V 40S4P rail driven by the PSU; this IPC knob is a setpoint only. Actual measured rail voltage is shown below.</small>
+    </div>
+    <div class="row" id="tuneRailRow" style="display:none">
+      <label>Actual Rail Voltage <small style="color:var(--dim)">live, measured PSU Vout</small></label>
+      <div id="tuneRailV" style="font-weight:600">&mdash;</div>
     </div>
     <div class="row">
       <label for="tunePowerTarget">Power Target <small style="color:var(--dim)">W (power-target loop, blank = leave unchanged)</small></label>
@@ -1290,6 +1295,21 @@ function renderFleet(d) {
   const fleetIsQ = (d.boards || []).some(b => b.board_kind === 'avalon_q');
   setLabel('fcorevlabel', fleetIsQ ? 'Avg PSU Rail' : 'Avg Core Voltage');
   $('fcorev').innerHTML = fx(f.avg_core_v, 'V', fleetIsQ ? 2 : 3);
+  // Live Tuning card: on the Avalon Q the "Core Voltage mV" field is really a
+  // raw DC-DC setpoint (~3392-3704), NOT millivolts of core voltage (and the
+  // IPC SET_VOLTAGE is a no-op on the Q -- the real ~24V 40S4P rail is driven
+  // by the PSU). Relabel the field and surface the actual measured rail
+  // voltage so the card stops presenting "3704 mV" as if it were the voltage.
+  if (fleetIsQ) {
+    setLabel('tuneVoltLabel', 'DC-DC Setpoint (raw)');
+    if ($('tuneVoltNote')) $('tuneVoltNote').style.display = 'block';
+    if ($('tuneRailRow')) $('tuneRailRow').style.display = '';
+    $('tuneRailV').textContent = (f.avg_core_v != null) ? f.avg_core_v.toFixed(2) + ' V' : 'unreadable';
+  } else {
+    setLabel('tuneVoltLabel', 'Core Voltage (mV)');
+    if ($('tuneVoltNote')) $('tuneVoltNote').style.display = 'none';
+    if ($('tuneRailRow')) $('tuneRailRow').style.display = 'none';
+  }
   $('fasic').innerHTML = fx(f.avg_asic_c, '°C', 1);
   $('foutlet').innerHTML = fx(f.avg_outlet_c, '°C', 1);
   $('fvr').innerHTML = fx(f.avg_fail_rate_pct, '%', 2);

@@ -55,14 +55,31 @@ pub enum StratumError {
 }
 
 impl StratumError {
-    /// Returns true for AuthorizationFailed and InvalidUrl, false otherwise.
+    /// Whether this error is unrecoverable and should not be retried.
+    ///
+    /// Only invalid URLs are fatal---a malformed address won't fix
+    /// itself. Everything else, including authorization failures, is
+    /// retried with backoff: stratum is unencrypted, so a "rejected"
+    /// authorize may come from a MITM or a transient pool error rather
+    /// than from truly wrong credentials, and giving up would let a
+    /// single forged packet halt mining until a manual restart.
     pub fn is_fatal(&self) -> bool {
-        matches!(
-            self,
-            StratumError::AuthorizationFailed(_) | StratumError::InvalidUrl(_)
-        )
+        matches!(self, StratumError::InvalidUrl(_))
     }
 }
 
 /// Convenient Result type for Stratum operations.
 pub type StratumResult<T> = Result<T, StratumError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_invalid_urls_are_fatal() {
+        assert!(StratumError::InvalidUrl("x".into()).is_fatal());
+        assert!(!StratumError::AuthorizationFailed("x".into()).is_fatal());
+        assert!(!StratumError::Disconnected.is_fatal());
+        assert!(!StratumError::Timeout.is_fatal());
+    }
+}
