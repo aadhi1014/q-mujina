@@ -148,20 +148,25 @@ export CC_riscv64gc_unknown_linux_gnu=riscv64-linux-gnu-gcc
 export PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_PATH=$U/pkgconfig
 export RUSTFLAGS="-C target-feature=+crt-static -L $U"
 cd ~/b/nano/mujina-upstream/mujina-miner
-cargo build --release --target riscv64gc-unknown-linux-gnu --features nano3s,avalon_q --bin mujina-minerd
+cargo build --release --target riscv64gc-unknown-linux-gnu --features avalon_q --bin mujina-minerd
 riscv64-linux-gnu-strip --strip-all -o mujina-minerd.stripped \
     ../target/riscv64gc-unknown-linux-gnu/release/mujina-minerd
 ```
 
-> **Build with `--features nano3s,avalon_q`.** The Q has its own board driver
-> (`mujina-miner/src/board/avalon_q/`, gated by the `avalon_q` feature) that
-> `run_q5.sh` activates by exporting `MUJINA_AVALON_Q_ENABLE=1`. It reuses the
-> nano3s IPC shim (`rtos_core/tools/nano3s_ipc_shim.c`), so build **both**
-> features: the device's env var selects `avalon_q` at runtime and the nano3s
-> driver simply no-ops (its `MUJINA_NANO3S_ENABLE` is unset). Building
-> `--features nano3s` **alone** produces a minerd with no matching board driver —
-> it logs `nano3s board not configured`, never triggers enumeration, and rtos
-> sits in `phase=init`.
+> **Build with `--features avalon_q` (that feature ALONE — not `nano3s`, not
+> both).** The Q has its own self-contained board driver
+> (`mujina-miner/src/board/avalon_q/`) that `run_q5.sh` activates by exporting
+> `MUJINA_AVALON_Q_ENABLE=1`; it brings its own copy of the chip structs and
+> reuses the IPC shim (`rtos_core/tools/nano3s_ipc_shim.c`, compiled whenever
+> either board feature is on). Two traps:
+> - `--features nano3s` **alone** → no Q board driver compiled in → minerd logs
+>   `nano3s board not configured`, enumeration never starts, rtos sits in
+>   `phase=init`.
+> - `--features nano3s,avalon_q` (**both**) → it mines, but the dashboard's
+>   per-chip detail selector is `avalon_q only when nano3s is off`, so with both
+>   on it reads the **nano3s** board's snapshot, which is empty (that worker
+>   never runs) → the Info page and `/data` show **zero chips**. Build the
+>   `avalon_q` feature by itself.
 
 If you only changed `rtos_core` (the common case), **reuse the existing
 `mujina-minerd`** instead of rebuilding — keeping the known-good minerd avoids
