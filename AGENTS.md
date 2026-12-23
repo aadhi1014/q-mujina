@@ -148,14 +148,20 @@ export CC_riscv64gc_unknown_linux_gnu=riscv64-linux-gnu-gcc
 export PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_PATH=$U/pkgconfig
 export RUSTFLAGS="-C target-feature=+crt-static -L $U"
 cd ~/b/nano/mujina-upstream/mujina-miner
-cargo build --release --target riscv64gc-unknown-linux-gnu --features nano3s --bin mujina-minerd
+cargo build --release --target riscv64gc-unknown-linux-gnu --features nano3s,avalon_q --bin mujina-minerd
 riscv64-linux-gnu-strip --strip-all -o mujina-minerd.stripped \
     ../target/riscv64gc-unknown-linux-gnu/release/mujina-minerd
 ```
 
-> `--features nano3s` is correct for the Q — the Q reuses the nano3s IPC shim
-> (`rtos_core/tools/nano3s_ipc_shim.c`); the PSU/fan differences are handled at
-> runtime, not by a build feature.
+> **Build with `--features nano3s,avalon_q`.** The Q has its own board driver
+> (`mujina-miner/src/board/avalon_q/`, gated by the `avalon_q` feature) that
+> `run_q5.sh` activates by exporting `MUJINA_AVALON_Q_ENABLE=1`. It reuses the
+> nano3s IPC shim (`rtos_core/tools/nano3s_ipc_shim.c`), so build **both**
+> features: the device's env var selects `avalon_q` at runtime and the nano3s
+> driver simply no-ops (its `MUJINA_NANO3S_ENABLE` is unset). Building
+> `--features nano3s` **alone** produces a minerd with no matching board driver —
+> it logs `nano3s board not configured`, never triggers enumeration, and rtos
+> sits in `phase=init`.
 
 If you only changed `rtos_core` (the common case), **reuse the existing
 `mujina-minerd`** instead of rebuilding — keeping the known-good minerd avoids
