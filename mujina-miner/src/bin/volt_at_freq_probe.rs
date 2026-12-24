@@ -9,6 +9,7 @@
 use std::fs;
 use std::time::{Duration, Instant};
 
+#[cfg(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux"))]
 #[link(name = "nano3s_ipc_shim", kind = "static")]
 #[link(name = "ipcmsg", kind = "static")]
 unsafe extern "C" {
@@ -96,6 +97,7 @@ fn read_last_status(contents: &str) -> Option<(u64, u64, f64, f64, f64)> {
     None
 }
 
+#[cfg(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux"))]
 fn main() {
     let rc = unsafe { nano3s_ipc_open() };
     if rc != 0 {
@@ -218,4 +220,10 @@ fn main() {
 
     unsafe { nano3s_ipc_close() };
     eprintln!("[volt_at_freq_probe] done, closed");
+}
+
+#[cfg(not(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux")))]
+fn main() {
+    eprintln!("This hardware probe requires Avalon Q firmware on RISC-V Linux.");
+    std::process::exit(1);
 }

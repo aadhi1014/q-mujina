@@ -1,10 +1,7 @@
 pub(crate) mod bitaxe;
 pub(crate) mod cpu;
 pub(crate) mod emberone00;
-#[cfg(feature = "avalon_q")]
 pub(crate) mod avalon_q;
-#[cfg(feature = "nano3s")]
-pub(crate) mod nano3s;
 pub mod pattern;
 
 use anyhow::Result;

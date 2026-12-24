@@ -293,7 +293,7 @@ pub struct AutotuneLogResponse {
 
 /// Request body for `PATCH /api/v0/boards/{name}/pause`.
 ///
-/// Goes through `board::nano3s::write_pause_command()`: pause sends an
+/// Goes through `board::avalon_q::write_pause_command()`: pause sends an
 /// IPC message to `rtos_core.elf` before cutting power; resume re-applies
 /// the chain's operating frequency and voltage rather than just
 /// re-powering it. No reboot required either direction.
@@ -308,7 +308,7 @@ pub struct BoardPauseRequest {
 /// is one of `"auto"` (default; automatic status indication), `"off"`,
 /// `"solid"`, `"rainbow"`, `"colorloop"`, `"breathe"`, `"blink"`,
 /// `"chase"`, `"chase_rainbow"`, `"scanner"`, `"twinkle"`, or
-/// `"fire_flicker"` -- see `board::nano3s::LedEffect` for what each does.
+/// `"fire_flicker"` -- see `board::avalon_q::LedEffect` for what each does.
 /// Not every effect uses every field (e.g. `"rainbow"` ignores `color`).
 /// Any field left unset keeps its current value -- e.g. a
 /// `brightness`-only request doesn't reset `effect`. `color` is a

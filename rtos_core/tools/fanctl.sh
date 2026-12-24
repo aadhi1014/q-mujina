@@ -12,14 +12,16 @@
 # tach reg0x14 (4x u16 LE, RPM=30e6/count).
 LOG=/data/fanctl.log; : > "$LOG"
 BUS=3; ADDR=0x10
-TARGET=80              # chip (temp_max) setpoint, degC -- within the 75-83 working band
+TARGET=95              # chip (temp_max) setpoint, degC -- within the 75-83 working band
 MIN=50; MAX=100        # MIN floor 50% (~1600rpm): idle fans clearly audible + cooling margin
 KP=4; KI=1; DSCALE=10  # velocity-PI gains (math in deci-degC)
 SLEW_UP=3; SLEW_DN=1   # max duty %/tick: ease in a touch faster than it eases out
 EMA_DEN=6              # temp smoothing: ts += (t-ts)/EMA_DEN  (higher = smoother)
-HARD_C=88; RESUME_C=84 # emergency: slam MAX before the 90C guard drops voltage
+HARD_C=100; RESUME_C=96 # emergency: slam MAX before the 90C guard drops voltage
 TICK=4
 STATUS=/sharefs/ipc6.log
+HEARTBEAT=/tmp/mujina_chip_tmax  # minerd rewrites this every mining cycle = liveness beat
+HB_TIMEOUT=20          # s: if the beat is older than this, mining is dead/stuck -> fans 100%
 say(){ echo "$(date +%H:%M:%S) $*" >> "$LOG"; }
 fan_period(){ i2cset -y $BUS $ADDR 0x15 0xa8 0x61 0xc9 i 2>/dev/null; }
 fan_duty(){ i2cset -y $BUS $ADDR 0x11 "$(printf '0x%02x' "$1")" 2>/dev/null; }
@@ -39,7 +41,20 @@ ts10=0; eprev=0; duty=55; emerg=0
 fan_duty $duty
 say "v9 CONST-TEMP start: target=${TARGET}C Kp=$KP Ki=$KI slew=+${SLEW_UP}/-${SLEW_DN} ema=1/$EMA_DEN hard=${HARD_C}"
 while true; do
-  t=$(grep "temp_max=" "$STATUS" 2>/dev/null | tail -1 | sed -n 's/.*temp_max=\([0-9]*\).*/\1/p')
+  # HEARTBEAT FAILSAFE: minerd rewrites $HEARTBEAT every mining cycle. If it is
+  # missing or STALE (older than HB_TIMEOUT), mining is dead or stuck -- rtos
+  # wedged, minerd crashed, enum lost, or stock mm_miner took over -- so there is
+  # NO trustworthy chip temp and we must assume the worst: SLAM fans to 100%.
+  now=$(date +%s); hbmt=$(date -r "$HEARTBEAT" +%s 2>/dev/null || echo 0)
+  if [ $(( now - hbmt )) -gt $HB_TIMEOUT ]; then
+    fan_period; fan_duty $MAX; ts10=0
+    say "NO HEARTBEAT (beat age $((now-hbmt))s > ${HB_TIMEOUT}s) -> FANS 100%"; sleep $TICK; continue
+  fi
+  # Prefer the TRUE 160-chip max that mujina-minerd publishes to this file: the
+  # rtos STATUS temp_max only covers the rotating ~12-chip window and bounces,
+  # which made the fan hunt and overcool. Fall back to STATUS if it's absent.
+  t=$(cut -d. -f1 "$HEARTBEAT" 2>/dev/null)
+  case "$t" in ''|*[!0-9]*) t=$(grep "temp_max=" "$STATUS" 2>/dev/null | tail -1 | sed -n 's/.*temp_max=\([0-9]*\).*/\1/p') ;; esac
   if [ -z "$t" ]; then fan_period; fan_duty $MAX; say "no-temp->100"; sleep $TICK; continue; fi
   # per-mode target temp override (q_mode.sh writes /tmp/mujina_fan_target)
   if [ -r /tmp/mujina_fan_target ]; then

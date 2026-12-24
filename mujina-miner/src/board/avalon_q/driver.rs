@@ -1,11 +1,11 @@
-//! Avalon Nano3s board driver.
+//! Avalon Q board driver (adapted from the nano3s board).
 //!
 //! Bridges the mujina-miner scheduler/stratum stack to `rtos_core.elf`
 //! (the RTOS/big-core side that owns UART3 to the A3197S chain) over the
 //! IPCM protocol, via a C shim (`rtos_core/tools/nano3s_ipc_shim.c`,
-//! linked in by `build.rs` when the `nano3s` feature is enabled).
+//! linked in by `build.rs` for RISC-V Linux with the `avalon_q` feature).
 //!
-//! Modeled as a SINGLE [`HashThread`] for the whole 12-chip chain, not
+//! Modeled as a SINGLE [`HashThread`] for the whole 160-chip chain, not
 //! twelve -- there is one UART and one IPC channel, and `rtos_core.elf`
 //! does its own per-chip addressing internally (`toast_chip_select`).
 //!
@@ -34,7 +34,7 @@
 //!   this riscv64 target) `u32` words, no swap.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -44,7 +44,8 @@ use bitcoin::hashes::Hash;
 use bitcoin::hashes::sha256d;
 use tokio::sync::{mpsc, watch};
 
-use super::{BackplaneConnector, BoardInfo, VirtualBoardDescriptor};
+use crate::board::{BackplaneConnector, BoardInfo, VirtualBoardDescriptor};
+use super::detail::{AvalonQChipDetail, AvalonQDetail, Q_DETAIL};
 use crate::api_client::types::{
     BoardTelemetry, Fan, PowerMeasurement, TemperatureSensor, ThreadTelemetry,
 };
@@ -53,6 +54,177 @@ use crate::asic::hash_thread::{
 };
 use crate::job_source::{Extranonce2, GeneralPurposeBits, MerkleRootKind, MerkleRootTemplate};
 use crate::types::{Difficulty, HashRate, Temperature};
+
+// Direct Avalon Q mains-PSU driver (i2c-2 @0x2c) — replaces the nano3s
+// DC/DC voltage path. See qpsu.rs.
+#[path = "qpsu.rs"]
+mod qpsu;
+
+use std::sync::OnceLock;
+
+/// Process-wide handle to the Q mains PSU. Opened lazily on first use.
+static Q_PSU: OnceLock<Option<Mutex<qpsu::QPsu>>> = OnceLock::new();
+
+/// Fixed core-rail setpoint for first bring-up (10 mV units).
+///
+/// POWER TOPOLOGY (confirmed 2026-12-09, owner + Avalon A15-family reference):
+/// the 160 chips form **40 voltage domains in SERIES, 4 chips in PARALLEL per
+/// domain** (40S4P). One shared mains rail feeds the whole stack, so
+/// per-domain V = rail / 40. At the autotune's rail range (24.00-24.60 V) that
+/// is ~0.60-0.615 V/domain; the ~0.65 V/domain the owner measures corresponds
+/// to the top of the PSU's programmable range (~26 V). The 4 chips in a domain
+/// share that domain voltage and split its current.
+/// NOTE: this is the POWER stack, distinct from the 160-chip UART enumeration
+/// chain (older notes' "10 strings x 16" was the chain layout, not the rail).
+/// Control consequence: there is only ONE rail knob and it divides by 40, so a
+/// rail trim lands as ~(trim/40) per domain -- a 100 mV rail trim is only
+/// ~2.5 mV/domain. Combined with the freq<->rail PLL-lock coupling below, there
+/// is effectively NO independent per-domain undervolt headroom: frequency (via
+/// `level`, which lowers the rail with it) plus fans are the real thermal levers.
+const Q_SERIES_DOMAINS: i32 = 40; // voltage domains in series on the one rail
+#[allow(dead_code)] // documents the topology; 40 * 4 = 160 chips
+const Q_PARALLEL_CHIPS_PER_DOMAIN: i32 = 4; // chips paralleled within a domain
+/// Bring-up / ENUMERATE rail setpoint (10 mV units) = Canaan's Q `VOL_ENUM`.
+/// Was 2400 (24.00 V); changed to 2149 (21.49 V) on 2026-12-09 after diffing
+/// rtos vs Canaan-Creative/Avalon_mm + the canaan_sdk_for_linux: the Q's own
+/// `boardconf.ini` sets `VOL_ENUM = 2149`, and the SDK **energizes the rail at
+/// VOL_ENUM to enumerate** (test_mm_rail.c: "mm energizes at VOL_ENUM"), then
+/// ramps to the operating voltage. Enumerating at 24.00 V (what mujina did)
+/// left the 160-chip chain intermittently SILENT (read_ret=2 raw=0, 0/160).
+/// The operating voltage is applied afterward by the tune/autotune path
+/// (q_rail_10mv_for_core_mv), so this only governs the power-on/enum rail.
+const Q_PSU_VOLT_10MV: u16 = 2149; // 21.49 V = Canaan Q VOL_ENUM (enumerate voltage)
+
+/// Per-domain core voltage (volts) for a given rail setpoint in 10 mV units,
+/// under the 40S4P topology above. Used only for human-readable logging/telemetry
+/// -- the actuator is always the whole rail, never a single domain.
+fn q_domain_volts_for_rail_10mv(rail_10mv: u16) -> f64 {
+    (rail_10mv as f64 / 100.0) / Q_SERIES_DOMAINS as f64
+}
+/// Over-load limit (W). Stock mm_miner uses 1971 W; match it.
+const Q_PSU_OVERLOAD_W: u16 = 1971;
+
+fn q_psu() -> Option<&'static Mutex<qpsu::QPsu>> {
+    Q_PSU
+        .get_or_init(|| qpsu::QPsu::open().ok().map(Mutex::new))
+        .as_ref()
+}
+
+/// Bring the Q mains PSU up at the fixed bring-up setpoint (over-load, then
+/// voltage, then enable — the stock power_init order). Best-effort.
+fn q_psu_power_on() {
+    if let Some(p) = q_psu() {
+        match p.lock().unwrap().power_on(Q_PSU_VOLT_10MV, Q_PSU_OVERLOAD_W) {
+            Ok(()) => eprintln!(
+                "[avalon_q] PSU on: {}.{:02} V, overload {} W",
+                Q_PSU_VOLT_10MV / 100,
+                Q_PSU_VOLT_10MV % 100,
+                Q_PSU_OVERLOAD_W
+            ),
+            Err(e) => eprintln!("[avalon_q] PSU power_on failed: {e}"),
+        }
+    } else {
+        eprintln!("[avalon_q] could not open /dev/i2c-2 for PSU");
+    }
+}
+
+/// Rail-voltage endpoints coupled to the ASIC clock. On the Avalon Q the
+/// per-chip core voltage CANNOT be set (the SET_VOLTAGE IPC is a no-op; qpsu
+/// owns the single mains rail), so raising frequency requires raising the RAIL
+/// -- otherwise the PLL cannot lock at the higher clock and the chain emits no
+/// nonces (live-diagnosed 2026-12-05). Two measured anchors: LOW mines at
+/// 24.00V, and stock mm_miner runs full-hash (~1610W) at 24.60V. We map the
+/// worker's core-domain setpoint (nano3s units, 3392=LOW..3704=HIGH) linearly
+/// onto that rail range, clamped to the proven envelope so we never exceed
+/// stock's own full-hash voltage.
+const Q_CORE_MV_LOW: f64 = 3392.0;
+const Q_CORE_MV_HIGH: f64 = 3704.0;
+const Q_RAIL_10MV_LOW: f64 = 2400.0;  // 24.00 V
+const Q_RAIL_10MV_HIGH: f64 = 2460.0; // 24.60 V (stock full-hash)
+
+fn q_rail_10mv_for_core_mv(core_mv: i32) -> u16 {
+    let r = Q_RAIL_10MV_LOW
+        + (core_mv as f64 - Q_CORE_MV_LOW) * (Q_RAIL_10MV_HIGH - Q_RAIL_10MV_LOW)
+            / (Q_CORE_MV_HIGH - Q_CORE_MV_LOW);
+    r.round().clamp(Q_RAIL_10MV_LOW, Q_RAIL_10MV_HIGH) as u16
+}
+
+/// Apply a core-voltage setpoint on the Q: move the PSU RAIL to the mapped
+/// voltage (the real knob here) AND forward to the IPC (a harmless no-op on
+/// the Q, real on nano3s). Every voltage change in the worker goes through
+/// this so the rail always tracks the requested operating point. Returns the
+/// IPC rc, so call sites that checked `nano3s_ipc_set_voltage_raw`'s rc are
+/// unchanged.
+fn apply_core_voltage(core_mv: i32) -> i32 {
+    if let Some(p) = q_psu() {
+        let rail = q_rail_10mv_for_core_mv(core_mv);
+        match p.lock().unwrap().set_voltage_10mv(rail) {
+            Ok(()) => eprintln!(
+                "[avalon_q] rail -> {}.{:02}V (~{:.3}V/domain across {}S4P, core_mv setpoint={})",
+                rail / 100,
+                rail % 100,
+                q_domain_volts_for_rail_10mv(rail),
+                Q_SERIES_DOMAINS,
+                core_mv
+            ),
+            Err(e) => eprintln!("[avalon_q] rail set {rail}(10mV) failed: {e}"),
+        }
+    }
+    unsafe { nano3s_ipc_set_voltage_raw(core_mv) }
+}
+
+/// The Q's factory V/F operating point, parsed from
+/// `/data/factory/hashrate_cali.ini` -- the SAME file + field order Canaan's
+/// `cali_parse` uses (`max_pout-temp-volt-pll_start-pll_interval`). This is the
+/// point the silicon was actually binned and validated for; the hardcoded
+/// `AUTOTUNE_ANCHORS` do NOT match it (their top freq is the factory's start).
+struct QFactoryCali {
+    freq: [u32; 4],
+    /// core_mv that `q_rail_10mv_for_core_mv` maps back to the factory rail.
+    volt_core_mv: i32,
+    rail_10mv: u16,
+    max_pout_w: u16,
+    temp_c: u16,
+}
+
+/// Reads the first populated `cali_param0` (modes 0..2) from the Q's factory
+/// calibration. `volt` is the rail setpoint in 10mV units (2411 = 24.11V);
+/// `pll_start`+`pll_interval` build the 4 domains the same way every anchor does.
+fn q_read_factory_cali() -> Option<QFactoryCali> {
+    let txt = std::fs::read_to_string("/data/factory/hashrate_cali.ini").ok()?;
+    for line in txt.lines() {
+        let l = line.trim();
+        let rhs = match l.strip_prefix("cali_param0") {
+            Some(r) => r.trim_start().strip_prefix('=').map(|x| x.trim()).unwrap_or(""),
+            None => continue,
+        };
+        let p: Vec<&str> = rhs.split('-').collect();
+        if p.len() != 5 {
+            continue;
+        }
+        let nums: Option<Vec<u32>> = p.iter().map(|x| x.trim().parse::<u32>().ok()).collect();
+        let nums = match nums {
+            Some(n) if n.iter().all(|&v| v > 0) => n,
+            _ => continue,
+        };
+        let (mp, tp, vt, ps, pi) = (nums[0], nums[1], nums[2], nums[3], nums[4]);
+        let freq = [ps, ps + pi, ps + 2 * pi, ps + 3 * pi];
+        // Invert q_rail_10mv_for_core_mv: find the core_mv that maps to the
+        // factory rail (vt, 10mV units), so apply_core_voltage() hits it exactly.
+        let volt_core_mv = (Q_CORE_MV_LOW
+            + (vt as f64 - Q_RAIL_10MV_LOW) * (Q_CORE_MV_HIGH - Q_CORE_MV_LOW)
+                / (Q_RAIL_10MV_HIGH - Q_RAIL_10MV_LOW))
+            .round() as i32;
+        return Some(QFactoryCali {
+            freq,
+            volt_core_mv,
+            rail_10mv: vt as u16,
+            max_pout_w: mp as u16,
+            temp_c: tp as u16,
+        });
+    }
+    None
+}
 
 // ---------------------------------------------------------------------------
 // FFI: rtos_core/tools/nano3s_ipc_shim.{h,c}
@@ -92,7 +264,7 @@ struct Nano3sChipStatus {
 /// per-chip breakdown plus measured hashrate/fail-rate and chain-wide
 /// error counters.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Nano3sStatus {
     asics_total: u32,
     ghsmm: u32,
@@ -110,72 +282,27 @@ struct Nano3sStatus {
     regread_err: u32,
     chip_count: u8,
     chips: [Nano3sChipStatus; NANO3S_STATUS_MAX_CHIPS],
+    /// Per-chip measured hashrate for ALL chips, in GH/s / 4 (value*4 = GH/s,
+    /// 0 = not hashing). Mirrors ipc_status.chip_ghs4.
+    chip_ghs4: [u8; 160],
+    /// Physical chip index of chips[0]; the per-chip detail block is a
+    /// rotating window scattered into a persistent 160-entry table.
+    chip_base: u8,
 }
 
-/// Per-chip detail for the dashboard's Info page -- JSON-friendly
-/// reshaping of `Nano3sChipStatus` (wire types stay as-is, no unit
-/// conversion here; the page does that).
-#[derive(Clone, Debug, Default, serde::Serialize)]
-pub(crate) struct Nano3sChipDetail {
-    pub chip: u8,
-    pub temp_c: f32,
-    pub volt_mv: f32,
-    pub pll_cnt: [u8; 4],
-    pub pll_freq: [u16; 4],
-    pub nonce_timeout: u32,
-    pub nonce_heartbeat: u32,
-    pub nonce_data: u32,
-    pub ghsspd: f32,
-    pub spd_dh: f32,
+impl Default for Nano3sStatus {
+    /// repr(C), all-POD fields -> zeroed is a valid Default (and a
+    /// [u8; 160] array cannot derive Default).
+    fn default() -> Self { unsafe { core::mem::zeroed() } }
 }
 
-/// Full chain + per-chip detail snapshot -- everything the dashboard's
-/// Info page shows, sourced from the `IPC_MSG_STATUS` wire struct plus
-/// the INA226 power read and pool accept/reject counters. Built once per
-/// status poll (~200ms) in `run_worker()`, stored in `NANO3S_DETAIL`,
-/// read by `dashboard.rs`'s `/nano3s-detail` route. Kept separate from
-/// the generic multi-board `BoardTelemetry` (api_client/types.rs), which
-/// has no per-chip fields.
-#[derive(Clone, Debug, Default, serde::Serialize)]
-pub(crate) struct Nano3sDetail {
-    pub ipc_connected: bool,
-    pub paused: bool,
-    pub asics_total: u32,
-    /// Theoretical nameplate hashrate (PLL config * core count), GH/s.
-    pub ghsmm: u32,
-    /// Measured hashrate (SmartSpeed pass-count based), GH/s.
-    pub ghsspd: u32,
-    /// Internal SmartSpeed fail rate, percent.
-    pub spd_dh: f32,
-    pub temp_avg: f32,
-    pub temp_max: f32,
-    /// Last commanded (not read back) PLL frequency per domain, MHz.
-    pub pll_freq_commanded: [u32; 4],
-    /// Last commanded (not read back) core voltage, mV.
-    pub voltage_mv_commanded: u32,
-    pub err_crc: u32,
-    pub nonce_read_err: u32,
-    pub nonce_bad_len: u32,
-    pub nonce_overflow: u32,
-    /// Chain-wide only; no per-chip breakdown exists.
-    pub regread_err: u32,
-    pub chips: Vec<Nano3sChipDetail>,
-    /// USB-C PD input rail (INA226), not the ASIC core rail. ~27V typical.
-    pub ina_bus_v: f64,
-    pub ina_current_a: f64,
-    pub ina_power_w: f64,
-    pub shares_found: u32,
-    pub shares_accepted: u64,
-    pub shares_rejected: u64,
-    pub difficulty: f64,
-    pub job_id: Option<u32>,
-    /// Highest difficulty achieved by any nonce this process has seen
-    /// (session-scoped, resets on restart), regardless of whether it
-    /// cleared the pool's share target. See [`BEST_SHARE_DIFF`].
-    pub best_share_diff: f64,
-}
-
-static NANO3S_DETAIL: std::sync::Mutex<Option<Nano3sDetail>> = std::sync::Mutex::new(None);
+/// Persistent per-chip detail for all 160 chips. The big core ships FULL
+/// detail (temp/volt/PLL/nonce) for only a rotating ~12-chip window per status
+/// (K230 IPC content is capped at 1024 B), plus a live per-chip hashrate for
+/// every chip. We accumulate the rotating detail here so the dashboard shows
+/// full per-chip detail for all 160.
+static CHIP_DETAIL_ALL: std::sync::Mutex<Vec<AvalonQChipDetail>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// Running max of every nonce's achieved difficulty, updated in
 /// `verify_and_build_share()`. Same overflow guard as the hashrate
@@ -183,6 +310,10 @@ static NANO3S_DETAIL: std::sync::Mutex<Option<Nano3sDetail>> = std::sync::Mutex:
 /// can otherwise report a spurious near-infinite difficulty that would
 /// dominate this forever.
 static BEST_SHARE_DIFF: std::sync::Mutex<f64> = std::sync::Mutex::new(0.0);
+
+/// Local-verify pass/total counters (diagnostic only; see caller).
+static VERIFY_PASS: AtomicU64 = AtomicU64::new(0);
+static VERIFY_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 /// Ring buffer of recent hashrate-autotune log lines (every `eprintln!`
 /// under the `[nano3s] autotune:` prefix also lands here, via
@@ -237,16 +368,6 @@ pub(crate) fn get_autotune_log() -> Vec<AutotuneLogLine> {
         .collect()
 }
 
-/// Latest full detail snapshot, or `None` if no STATUS has arrived yet
-/// (e.g. IPC not connected). Called from `dashboard.rs`'s `/nano3s-detail`
-/// route.
-pub(crate) fn get_detail_snapshot() -> Option<Nano3sDetail> {
-    NANO3S_DETAIL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-}
-
 unsafe extern "C" {
     fn nano3s_ipc_open() -> i32;
     #[allow(clippy::too_many_arguments)]
@@ -267,6 +388,8 @@ unsafe extern "C" {
     ) -> i32;
     fn nano3s_ipc_poll_nonce(out: *mut Nano3sNonce) -> i32;
     fn nano3s_ipc_get_status(out: *mut Nano3sStatus) -> i32;
+    /// Task B: full 160-chip per-chip telemetry via the dedicated mujina_telem port.
+    fn nano3s_ipc_get_full_telem(out: *mut Nano3sChipStatus, max: i32) -> i32;
     fn nano3s_ipc_pause() -> i32;
     fn nano3s_ipc_resume() -> i32;
     fn nano3s_ipc_set_mode(pll_freq: *const u32, work_mode: u8) -> i32;
@@ -288,10 +411,22 @@ unsafe extern "C" {
 /// `max_pout(W)-temp(C)-volt(mV)-pll_start(MHz)-pll_interval(MHz)`.
 /// `pll_start`=210MHz, `pll_interval`=20MHz -> ramp target
 /// [210,230,250,270], kept under a 280MHz safety ceiling.
-const NANO3S_PLL_FREQ_TARGET: [u32; 4] = [210, 230, 250, 270];
+const NANO3S_PLL_FREQ_TARGET: [u32; 4] = [480, 500, 520, 540]; // stock mode2 HIGH
+
+/// Stock Q per-mode PLL/voltage, matching Canaan mode0/1/2 (pll_start + 20MHz
+/// interval, from gp_cali_param). Selected by MUJINA_AVALON_Q_MODE
+/// (0=LOW,1=MED,2=HIGH); default HIGH = stock full-hash point (~94 TH/s @ ~24.6V).
+/// core_mv maps to the Q rail via q_rail_10mv_for_core_mv().
+fn q_mode_cali() -> ([u32; 4], i32) {
+    match std::env::var("MUJINA_AVALON_Q_MODE").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(2) {
+        0 => ([267, 287, 307, 327], 3392), // LOW  -> rail 24.00V
+        1 => ([417, 437, 457, 477], 3496), // MED  -> rail 24.20V
+        _ => (NANO3S_PLL_FREQ_TARGET, 3704), // HIGH -> rail 24.60V (stock mode2)
+    }
+}
 /// Placeholder pre-STATUS hashrate estimate, used only until real STATUS
 /// telemetry (cal_ghsmm() in rtos_core/src/toast.c) arrives.
-const NANO3S_EXPECTED_HASHRATE_GHS: f64 = 100.0;
+const NANO3S_EXPECTED_HASHRATE_GHS: f64 = 40000.0; // Q LOW ~40 TH/s (was 100, nano3s placeholder)
 
 /// Ceiling on a single nonce's recorded difficulty for the fleet-level
 /// hashrate estimator. `verify_and_build_share()` records every reported
@@ -303,7 +438,7 @@ const NANO3S_EXPECTED_HASHRATE_GHS: f64 = 100.0;
 const NANO3S_MAX_SANE_DIFFICULTY: u64 = 100_000_000_000;
 
 /// Power-target voltage loop: given a target power in watts
-/// (`MUJINA_NANO3S_POWER_TARGET_W`, unset = feature off), steps core
+/// (`MUJINA_AVALON_Q_POWER_TARGET_W`, unset = feature off), steps core
 /// voltage up when measured power is below target and down when above,
 /// based on `ina_power_w` feedback (see `read_power_estimate()`), via the
 /// same live-tuning IPC path the dashboard/API use.
@@ -332,7 +467,7 @@ const POWER_TARGET_AVOID_MV: i32 = 3600;
 /// pd_ceiling_w_for_voltage -- see that function's doc comment) can
 /// actually supply up to 140W, and after flagging that this overrides
 /// the previously-established 133W limit.
-const POWER_TARGET_SAFETY_W: f64 = 137.0;
+const POWER_TARGET_SAFETY_W: f64 = 1900.0; // Avalon Q mains PSU (was 137W nano3s; real trip = effective_safety_w=1900W)
 /// How often this loop is allowed to change voltage -- gated past the
 /// SmartSpeed accumulation window (~131.1s, see toast.c's
 /// read_asic_spdlog()) so each step gets a chance to settle before being
@@ -415,14 +550,21 @@ const TEMP_TARGET_MIN_MHZ: u32 = 100;
 /// interval. Still faster than the original 0.05 this session started
 /// with.
 const AUTOTUNE_LEVEL_STEP: f64 = 0.08;
-/// How far past HIGH (level=1.0) the search is allowed to extrapolate,
-/// at explicit user request ("go above HIGH as long as power stays
-/// under 137W") -- a generous backstop against unbounded growth, not
-/// the real limiting factor: `level_to_freq_voltage_limit`'s own
-/// per-field clamps (500MHz/domain, 3800mV) saturate the useful range
-/// well before this at roughly level~=1.12-1.15, and the power/temp
-/// hard safety checks apply at every level regardless of range.
-const AUTOTUNE_LEVEL_MAX: f64 = 2.0;
+/// Top of the search range. Capped at HIGH (level=1.0) on the Q:
+/// `level_to_freq_voltage_limit` now reaches the factory HIGH frequency
+/// [480,500,520,540] exactly at level=1.0 (see its base clamp of 480),
+/// so there is no frequency headroom above 1.0 to extrapolate into --
+/// letting `level` climb past 1.0 only raised the DC-DC setpoint (and
+/// therefore heat) with zero frequency/hashrate gain, the same wasted-
+/// effort failure the hashrate-target block's doc comment already
+/// describes for the old HIGH-anchor cap. Frequency extrapolation past
+/// the factory-validated HIGH point is deliberately NOT offered here:
+/// 540MHz top is already thermally marginal (heat-soaks past 90C under
+/// sustained load), so more hashrate is a cooling problem, not a
+/// frequency-range one. The old value was 2.0 (a nano3s-era
+/// "go above HIGH under 137W" request that never applied to the Q's
+/// mains PSU). Power/temp hard safety checks still apply at every level.
+const AUTOTUNE_LEVEL_MAX: f64 = 1.0;
 const AUTOTUNE_CHECK_INTERVAL: Duration = Duration::from_secs(90);
 /// Minimum gap between forced-down safety steps -- live-verified
 /// 2026-09-16 that with no gate at all, a genuine 91.2C reading (a real
@@ -471,15 +613,56 @@ const AUTOTUNE_HASHRATE_DOWN_CONFIRM_TICKS: u32 = 3;
 /// fan's own 100C emergency so it's never the first thing to trip.
 const AUTOTUNE_TEMP_CEILING_C: f64 = 97.0;
 
+/// Thermal governor (2026-12-09, from live HW test): the autotune used to
+/// defend temperature only at `AUTOTUNE_TEMP_CEILING_C` (97C) on the slow
+/// `AUTOTUNE_FORCED_STEP_COOLDOWN` (15s) cadence, and its only lever was
+/// dropping `level` (i.e. frequency, the bluntest actuator). On the Q that
+/// let Tmax spike 84 -> 94.8C in a single 20s window at [447,467,487,507]
+/// *with fans already maxed*, blowing past the operator's 90C cap before
+/// anything reacted. This governor fixes both problems:
+///   - It reacts at a realistic ceiling with a soft/hard band, checked on a
+///     fast 5s cadence (not 15s/90s), so it catches a fast ramp early.
+///   - Lever order matches the physics and the operator's instruction:
+///     fans are assumed already maxed, so the FIRST move is to trim the
+///     DC-DC *setpoint* (undervolt) at the CURRENT frequency -- power ~ f*V^2,
+///     so a small setpoint cut sheds real heat for a tiny hashrate hit --
+///     and only if that is exhausted (or the chain destabilises) does it
+///     drop `level`/frequency.
+/// Soft band: start trimming the setpoint here.
+const AUTOTUNE_THERMAL_SOFT_C: f64 = 86.0;
+/// Hard band: setpoint trim exhausted (or chain unstable) -> drop frequency.
+const AUTOTUNE_THERMAL_HARD_C: f64 = 89.0;
+/// Recovery hysteresis: only restore trimmed setpoint / resume climbing once
+/// Tmax falls this far below the soft band, so it doesn't chatter.
+const AUTOTUNE_THERMAL_RECOVER_C: f64 = 82.0;
+/// One undervolt step, on the same 26mV DC-DC grid the rest of the file uses.
+const AUTOTUNE_VOLT_TRIM_STEP_MV: i32 = 26;
+/// Max undervolt below the level's calibrated setpoint. Capped at ONE 26mV
+/// step on purpose, because of the 40S4P topology (see Q_SERIES_DOMAINS): the
+/// rail divides across 40 series domains, so a 26mV setpoint trim is only
+/// ~0.5mV/domain and a 52mV trim ~1mV/domain -- undervolt simply cannot shed
+/// meaningful heat on this board, and pushing the rail lower also starves the
+/// current frequency's PLL lock (the chain stops returning nonces). So the
+/// governor takes at most one small, mostly-symbolic undervolt nudge (honouring
+/// "voltage before frequency" where it's safe) and then drops FREQUENCY, which
+/// on the shared rail is the real coordinated V+F reduction. The spd_dh guard
+/// (`AUTOTUNE_THERMAL_SPD_DH_UNSTABLE`) still abandons the trim and drops
+/// frequency immediately if even that small nudge destabilises the chain.
+const AUTOTUNE_VOLT_TRIM_MAX_MV: i32 = 26;
+/// SmartSpeed defect-rate above which an undervolt trim is judged unstable.
+const AUTOTUNE_THERMAL_SPD_DH_UNSTABLE: f64 = 3.0;
+/// Fast cadence for the thermal governor (vs the 90s search / 15s forced).
+const AUTOTUNE_THERMAL_CHECK: Duration = Duration::from_secs(5);
+
 /// `(level, pll_freq_mhz, voltage_mv, temp_limit_c)` calibration anchors
 /// from `/data/factory/hashrate_cali.ini` -- LOW/MED/HIGH, the same
 /// three real validated operating points every other feature in this
 /// file (temp-target's recovery ceiling, the power-target voltage
 /// range) is ultimately anchored to.
 const AUTOTUNE_ANCHORS: [(f64, [u32; 4], u32, f64); 3] = [
-    (0.0, [210, 230, 250, 270], 3392, 80.0),
-    (0.5, [338, 358, 378, 398], 3496, 85.0),
-    (1.0, [420, 440, 460, 480], 3704, 90.0),
+    (0.0, [267, 287, 307, 327], 3392, 80.0), // LOW  (stock mode0)
+    (0.5, [417, 437, 457, 477], 3496, 85.0), // MED  (stock mode1)
+    (1.0, [480, 500, 520, 540], 3704, 90.0), // HIGH (stock mode2)
 ];
 
 /// Interpolates `(pll_freq_mhz, voltage_mv, temp_limit_c)` for a given
@@ -552,10 +735,20 @@ fn level_to_freq_voltage_limit(level: f64) -> ([u32; 4], u32, f64) {
     // calibration anchor shares -- keeps every generated point
     // non-decreasing across domains, which `patch_board_tuning`'s own
     // validator requires, rather than risking independent per-domain
-    // rounding drift. Clamped to 440 so domain3 (base+60) never exceeds
-    // the 500MHz/domain absolute ceiling.
+    // rounding drift. Clamped to 480 so domain3 (base+60) reaches EXACTLY
+    // the factory HIGH anchor's top domain (540MHz) at level=1.0, and no
+    // further. The old clamp of 440 structurally pinned the autotuner's
+    // reachable top to [440,460,480,500] (~91 TH/s nameplate) -- ~8% below
+    // the factory HIGH point [480,500,520,540] (~99 TH/s nameplate) that
+    // stock runs and that we've verified by hand. That made every hashrate
+    // target at/above ~92 TH/s unreachable: frequency saturated at
+    // level~=0.68 while `level` kept climbing (raising only setpoint/heat
+    // for zero hashrate gain). 480 is the top validated silicon point; we
+    // do NOT extrapolate frequency past factory HIGH (unproven + already
+    // thermally marginal at 540 top), so 96 TH/s *sustained* is now a
+    // cooling problem, not an autotune ceiling.
     let base = (lo_freq[0] as f64 + frac * (hi_freq[0] as f64 - lo_freq[0] as f64)).round() as i32;
-    let base = base.clamp(TEMP_TARGET_MIN_MHZ as i32, 440);
+    let base = base.clamp(TEMP_TARGET_MIN_MHZ as i32, 480);
     let freq = [base as u32, (base + 20) as u32, (base + 40) as u32, (base + 60) as u32];
 
     let volt_f = lo_volt as f64 + frac * (hi_volt as f64 - lo_volt as f64);
@@ -629,27 +822,27 @@ const HEADER_MERKLE_OFFSET: i32 = 36;
 
 inventory::submit! {
     VirtualBoardDescriptor {
-        device_type: "nano3s",
-        name: "Avalon Nano3s",
-        create_fn: || Box::pin(create_nano3s_board()),
+        device_type: "avalon_q",
+        name: "Avalon Q",
+        create_fn: || Box::pin(create_avalon_q_board()),
     }
 }
 
 fn env_enabled() -> bool {
-    std::env::var("MUJINA_NANO3S_ENABLE")
+    std::env::var("MUJINA_AVALON_Q_ENABLE")
         .map(|v| v == "1")
         .unwrap_or(false)
 }
 
-async fn create_nano3s_board() -> Result<BackplaneConnector> {
+async fn create_avalon_q_board() -> Result<BackplaneConnector> {
     if !env_enabled() {
-        anyhow::bail!("nano3s board not configured (MUJINA_NANO3S_ENABLE not set to 1)");
+        anyhow::bail!("Avalon Q board not configured (MUJINA_AVALON_Q_ENABLE not set to 1)");
     }
 
     let info = BoardInfo {
-        model: "Avalon Nano3s (A3197S x12)".into(),
+        model: "Avalon Q (A3197S x160)".into(),
         firmware_version: None,
-        serial_number: Some("nano3s-0".into()),
+        serial_number: Some("avalon-q-0".into()),
     };
 
     let initial_state = BoardTelemetry {
@@ -662,7 +855,7 @@ async fn create_nano3s_board() -> Result<BackplaneConnector> {
     // sends an update on every fresh IPC_MSG_STATUS.
     let (telemetry_tx, telemetry_rx) = watch::channel(initial_state);
 
-    let thread = Nano3sHashThread::new(telemetry_tx)?;
+    let thread = AvalonQHashThread::new(telemetry_tx)?;
 
     Ok(BackplaneConnector {
         info,
@@ -699,6 +892,10 @@ struct JobContext {
     merkle_branches: Vec<bitcoin::TxMerkleNode>,
     ntime: u32,
     share_target: bitcoin::pow::Target,
+    /// The target actually written to the chip (= template.share_target); the
+    /// chip reports one nonce per this difficulty, so the hashrate estimator
+    /// weights each reported nonce by this, not by task.share_target.
+    chip_target: bitcoin::pow::Target,
     share_tx: mpsc::Sender<Share>,
     /// Pre-bswap `base_version | candidate[mid_id]` values, one per
     /// AsicBoost mid_id slot -- see `nano3s_vmask_candidates()`.
@@ -745,8 +942,17 @@ fn compute_merkle_root_for_nonce2(ctx: &JobContext, nonce2: u32) -> bitcoin::TxM
 /// selects which of the 8 AsicBoost vmask candidates the chip used for
 /// this nonce; the header's version field is set from
 /// `ctx.vmask_candidates[mid_id]`, falling back to `ctx.version_base` for
-/// an out-of-range index. `ctx.ntime` is used directly, with no
-/// carry-reconstruction (ntime-rolling is disabled on this chip).
+/// an out-of-range index.
+///
+/// `ntime_offset` (mirrors `Nano3sNonce.ntime` / `struct toast_nonce.ntime`,
+/// the byte the chip reports per nonce) is the ntime the chip rolled to
+/// within its `REG_ROLLTIME` window. It MUST be added to the job's base
+/// `ctx.ntime`, exactly as Canaan's `roll_work_ntime()` does
+/// (cgminer.c: `ntime = be32toh(header[68]); ntime += noffset`). The chip
+/// reaches tens of distinct ntime values per work packet, so dropping the
+/// offset discards every nonce found at a rolled ntime (~97% of them) --
+/// they fail the local hash check and never reach the pool, which is why
+/// the chain hashes full power yet the pool sees only a few TH/s.
 ///
 /// The 80-byte header message is hashed with the following byte layout:
 /// version and nonce in natural big-endian byte form (no transform);
@@ -757,8 +963,11 @@ fn compute_merkle_root_for_nonce2(ctx: &JobContext, nonce2: u32) -> bitcoin::TxM
 /// layout (it always uses standard consensus serialization), so `nonce`
 /// is byte-swapped before being handed to `Header`, which then produces
 /// the correct hash via its normal little-endian consensus encoding.
-fn verify_and_build_share(ctx: &JobContext, nonce2: u32, nonce: u32, mid_id: u8) -> (Share, bool) {
+fn verify_and_build_share(ctx: &JobContext, nonce2: u32, nonce: u32, mid_id: u8, ntime_offset: u8) -> (Share, bool) {
     let merkle_root = compute_merkle_root_for_nonce2(ctx, nonce2);
+    // The chip rolls ntime within its REG_ROLLTIME window and reports the
+    // offset per nonce; reconstruct with base+offset (Canaan roll_work_ntime).
+    let rolled_ntime = ctx.ntime.wrapping_add(ntime_offset as u32);
     // Select this mid_id slot's vmask candidate as the version field.
     let version_word = ctx
         .vmask_candidates
@@ -779,7 +988,7 @@ fn verify_and_build_share(ctx: &JobContext, nonce2: u32, nonce: u32, mid_id: u8)
         version,
         prev_blockhash: ctx.prev_blockhash,
         merkle_root,
-        time: ctx.ntime,
+        time: rolled_ntime,
         bits: ctx.bits,
         nonce: nonce.swap_bytes(),
     };
@@ -810,7 +1019,7 @@ fn verify_and_build_share(ctx: &JobContext, nonce2: u32, nonce: u32, mid_id: u8)
         nonce,
         hash,
         version,
-        ntime: ctx.ntime,
+        ntime: rolled_ntime,
         // Exactly the pool-negotiated width (`ctx.en2_size`): the chip's
         // low bytes, plus `en2_high` above 4 bytes. Ported from
         // IxTechCrypto/mujina (dynamic extranonce2).
@@ -827,7 +1036,12 @@ fn verify_and_build_share(ctx: &JobContext, nonce2: u32, nonce: u32, mid_id: u8)
         // above) rather than `ctx.share_target`, since every reported
         // nonce is recorded (not just accepted shares) -- an unbiased
         // "shares method" estimator once averaged over many nonces.
-        expected_work: capped_diff.to_target().to_work(),
+        // COPIUM FIX: count each reported nonce as the chip SEARCH-TARGET work
+        // (the difficulty the chip was set to find), not its achieved difficulty.
+        // Achieved-diff (capped at 1e11) is dominated by rare very-low hashes ->
+        // wildly inflated/noisy hashrate. Target-work per nonce is the correct
+        // shares-method estimate and converges to the true hashrate.
+        expected_work: ctx.chip_target.to_work(),
     };
     (share, local_verify_passed)
 }
@@ -848,7 +1062,7 @@ enum WorkerCommand {
     Shutdown,
 }
 
-pub struct Nano3sHashThread {
+pub struct AvalonQHashThread {
     command_tx: std::sync::mpsc::Sender<WorkerCommand>,
     event_rx: Option<mpsc::Receiver<HashThreadEvent>>,
     status: Arc<Mutex<HashThreadStatus>>,
@@ -856,7 +1070,7 @@ pub struct Nano3sHashThread {
     _thread_handle: Option<std::thread::JoinHandle<()>>,
 }
 
-impl Nano3sHashThread {
+impl AvalonQHashThread {
     fn new(telemetry_tx: watch::Sender<BoardTelemetry>) -> Result<Self> {
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
         let (evt_tx, evt_rx) = mpsc::channel(100);
@@ -864,9 +1078,9 @@ impl Nano3sHashThread {
         let status_clone = Arc::clone(&status);
 
         let handle = std::thread::Builder::new()
-            .name("nano3s-worker".into())
+            .name("avalon-q-worker".into())
             .spawn(move || run_worker(cmd_rx, evt_tx, status_clone, telemetry_tx))
-            .map_err(|e| anyhow!("failed to spawn nano3s worker thread: {e}"))?;
+            .map_err(|e| anyhow!("failed to spawn Avalon Q worker thread: {e}"))?;
 
         Ok(Self {
             command_tx: cmd_tx,
@@ -878,16 +1092,16 @@ impl Nano3sHashThread {
     }
 }
 
-impl Drop for Nano3sHashThread {
+impl Drop for AvalonQHashThread {
     fn drop(&mut self) {
         let _ = self.command_tx.send(WorkerCommand::Shutdown);
     }
 }
 
 #[async_trait]
-impl HashThread for Nano3sHashThread {
+impl HashThread for AvalonQHashThread {
     fn name(&self) -> &str {
-        "Avalon Nano3s (A3197S x12)"
+        "Avalon Q (A3197S x160)"
     }
 
     fn capabilities(&self) -> &HashThreadCapabilities {
@@ -1095,6 +1309,7 @@ fn send_task_to_chain(job_id: u32, task: &HashTask, work_restart: bool) -> Resul
         merkle_branches: mrt.merkle_branches.clone(),
         ntime: task.ntime,
         share_target: task.share_target,
+        chip_target: template.share_target,
         share_tx: task.share_tx.clone(),
         vmask_candidates,
     }))
@@ -1127,25 +1342,18 @@ fn i2c_read_word(bus: u32, addr: u32, reg: u32) -> Option<u32> {
     if val > 0xFFFF { None } else { Some(val) }
 }
 
-/// Reads the INA226 and returns `(bus_v, current_a, power_w)`. This is
-/// the USB-C PD input rail, not the ASIC core rail.
+/// Reads the Q mains PSU (i2c-2 @0x2c) and returns `(bus_v, current_a, power_w)`.
+/// On the Q this IS the ASIC core rail (reg 0x07 Vout, 0x09 Pout); the nano3s
+/// INA226/PD input rail does not exist here. Returns zeros if unavailable.
 fn read_power_estimate() -> (f64, f64, f64) {
-    let (Some(raw_bus), Some(raw_shunt)) = (
-        i2c_read_word(POWER_I2C_BUS, POWER_I2C_ADDR, 0x02),
-        i2c_read_word(POWER_I2C_BUS, POWER_I2C_ADDR, 0x01),
-    ) else {
+    let Some(p) = q_psu() else {
         return (0.0, 0.0, 0.0);
     };
-
-    let bv_swapped = ((raw_bus & 0xff) << 8) | ((raw_bus >> 8) & 0xff);
-    let sv_swapped = ((raw_shunt & 0xff) << 8) | ((raw_shunt >> 8) & 0xff);
-    let shunt_signed = sv_swapped as u16 as i16;
-
-    let bus_v = bv_swapped as f64 * 1.25 / 1000.0;
-    let shunt_v = shunt_signed as f64 * 0.0025 / 1000.0;
-    let current_a = shunt_v / 0.010; // assumed 10mOhm shunt, unconfirmed
-
-    (bus_v, current_a, bus_v * current_a)
+    let g = p.lock().unwrap();
+    let bus_v = g.vout_10mv().map(|v| v as f64 / 100.0).unwrap_or(0.0);
+    let power_w = g.pout_w().map(|w| w as f64).unwrap_or(0.0);
+    let current_a = if bus_v > 0.0 { power_w / bus_v } else { 0.0 };
+    (bus_v, current_a, power_w)
 }
 
 fn i2c_read_byte(bus: u32, addr: u32, reg: u32) -> Option<u8> {
@@ -2318,9 +2526,42 @@ fn run_worker(
     // used to live only in local variables and silently reset to
     // hardcoded defaults on every reboot, a real reported bug).
     let persisted_tuning = load_tuning();
-    let startup_pll_freq = persisted_tuning.pll_freq_mhz.unwrap_or(NANO3S_PLL_FREQ_TARGET);
+    // Factory-cali mode (env MUJINA_AVALON_Q_FACTORY_CALI=1): pin the chain to
+    // the Q's own binned V/F from hashrate_cali.ini, bypassing the hardcoded
+    // anchors (now reach factory HIGH 540MHz at level=1.0, but this pins the
+    // exact binned per-domain V/F from hashrate_cali.ini rather than the
+    // three generic LOW/MED/HIGH anchors).
+    let factory_cali: Option<QFactoryCali> =
+        if std::env::var("MUJINA_AVALON_Q_FACTORY_CALI").ok().as_deref() == Some("1") {
+            match q_read_factory_cali() {
+                Some(fc) => {
+                    eprintln!(
+                        "[avalon_q] FACTORY CALI MODE: freq={:?} rail={}.{:02}V pout_cap={}W temp={}C (autotune pinned)",
+                        fc.freq, fc.rail_10mv / 100, fc.rail_10mv % 100, fc.max_pout_w, fc.temp_c
+                    );
+                    Some(fc)
+                }
+                None => {
+                    eprintln!("[avalon_q] FACTORY CALI requested but hashrate_cali.ini has no populated mode");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+    let (q_mode_freq, q_mode_core_mv) = q_mode_cali();
+    let startup_pll_freq = factory_cali
+        .as_ref()
+        .map(|fc| fc.freq)
+        .unwrap_or_else(|| persisted_tuning.pll_freq_mhz.unwrap_or(q_mode_freq));
     let mut psu_override_max_w = load_psu_override_w();
     let mut last_pd_ceiling_logged_w: Option<f64> = None;
+
+    // Avalon Q: bring the mains PSU rail up BEFORE opening IPC. The IPC
+    // connect is what unblocks rtos_core's RST + 160-chip enumeration, and
+    // the chain must be powered for that to succeed (on the Q the PSU is
+    // driven here from Linux, not by the big core).
+    q_psu_power_on();
 
     let rc = unsafe { nano3s_ipc_open() };
     let ipc_ok = rc == 0;
@@ -2334,15 +2575,31 @@ fn run_worker(
         // IPC_MSG_SET_MODE -- to the persisted frequency if one was saved,
         // otherwise the hardcoded LOW-mode-ish default. Fire-and-forget --
         // rtos_core applies the gradual ramp on its own worker thread.
-        let rc = unsafe { nano3s_ipc_set_mode(startup_pll_freq.as_ptr(), 0) };
-        if rc != 0 {
-            eprintln!("[nano3s] nano3s_ipc_set_mode failed -- chain will stay at cold bring-up clock");
-        }
-        if let Some(mv) = persisted_tuning.voltage_mv {
-            let rc = unsafe { nano3s_ipc_set_voltage_raw(mv as i32) };
+        // V/F ordering (Canaan vf_step_toward): raise the rail to the target
+        // voltage BEFORE commanding the (possibly high) startup frequency, so the
+        // chain is never asked to clock faster than the current voltage supports.
+        // Freq-first left the chain hung/silent at the factory 480-540MHz point.
+        if let Some(fc) = &factory_cali {
+            let rc = apply_core_voltage(fc.volt_core_mv);
+            if rc != 0 {
+                eprintln!("[nano3s] factory-cali startup voltage apply failed");
+            }
+        } else if let Some(mv) = persisted_tuning.voltage_mv {
+            let rc = apply_core_voltage(mv as i32);
             if rc != 0 {
                 eprintln!("[nano3s] startup nano3s_ipc_set_voltage_raw failed");
             }
+        } else {
+            // No cali/persisted: apply the selected Q mode voltage before the
+            // (possibly high) startup frequency -- V-before-F, stock mode2 ~24.6V.
+            let rc = apply_core_voltage(q_mode_core_mv);
+            if rc != 0 {
+                eprintln!("[avalon_q] startup mode voltage apply failed");
+            }
+        }
+        let rc = unsafe { nano3s_ipc_set_mode(startup_pll_freq.as_ptr(), 0) };
+        if rc != 0 {
+            eprintln!("[nano3s] nano3s_ipc_set_mode failed -- chain will stay at cold bring-up clock");
         }
 
         // Declare a known-good estimate immediately rather than leaving
@@ -2381,7 +2638,7 @@ fn run_worker(
     // Autotune owns frequency+voltage when enabled -- power_target_w
     // must resolve to None at startup, full stop, not just when its own
     // persisted field is empty. Live-verified 2026-09-16 that skipping
-    // this check let the MUJINA_NANO3S_POWER_TARGET_W env var fallback
+    // this check let the MUJINA_AVALON_Q_POWER_TARGET_W env var fallback
     // (a stale 62W default baked into the startup script from much
     // earlier work) silently wake the power-target loop anyway even
     // though the persisted field itself was correctly cleared -- its
@@ -2393,7 +2650,7 @@ fn run_worker(
         None
     } else {
         persisted_tuning.power_target_w.or_else(|| {
-            std::env::var("MUJINA_NANO3S_POWER_TARGET_W")
+            std::env::var("MUJINA_AVALON_Q_POWER_TARGET_W")
                 .ok()
                 .and_then(|s| s.trim().parse::<f64>().ok())
         })
@@ -2454,6 +2711,12 @@ fn run_worker(
     let mut next_autotune_check = std::time::Instant::now() + AUTOTUNE_CHECK_INTERVAL;
     let mut autotune_over_ticks: u32 = 0;
     let mut next_autotune_forced_check = std::time::Instant::now();
+    // Thermal governor state (see AUTOTUNE_THERMAL_* constants). The trim is
+    // an undervolt offset (mV) subtracted from the level's calibrated
+    // setpoint at the current frequency; it is the first thermal lever,
+    // frequency is the last.
+    let mut autotune_volt_trim_mv: i32 = 0;
+    let mut next_autotune_thermal_check = std::time::Instant::now();
 
     loop {
         // Poll for an external pause/resume via MUJINA_CONTROL_FILE,
@@ -2479,7 +2742,7 @@ fn run_worker(
                     eprintln!("[nano3s] post-resume nano3s_ipc_set_mode failed -- chain may stay at cold bring-up clock");
                 }
                 if let Some(mv) = last_applied_voltage_mv {
-                    let rc = unsafe { nano3s_ipc_set_voltage_raw(mv) };
+                    let rc = apply_core_voltage(mv);
                     if rc != 0 {
                         eprintln!("[nano3s] post-resume nano3s_ipc_set_voltage_raw failed");
                     }
@@ -2517,7 +2780,7 @@ fn run_worker(
                         match fields[4].parse::<i32>() {
                             Ok(mv) => {
                                 *pending_voltage_down = None;
-                                let rc = unsafe { nano3s_ipc_set_voltage_raw(mv) };
+                                let rc = apply_core_voltage(mv);
                                 if rc != 0 {
                                     eprintln!("[nano3s] tuning: nano3s_ipc_set_voltage_raw failed");
                                 } else {
@@ -2547,6 +2810,13 @@ fn run_worker(
                                     // throttle recovers back up to -- see
                                     // temp_throttle_base_freq's doc comment.
                                     temp_throttle_base_freq = last_applied_pll_freq;
+                                    // Snap the PSU freq-ceiling to the commanded
+                                    // freq too. Without this, a stale low
+                                    // psu_ceiling_freq (recovers only +step/30s)
+                                    // clamps the new freq straight back to LOW in
+                                    // the combined-apply below -- the bug that made
+                                    // tune-ups revert to [267,287,307,327].
+                                    psu_ceiling_freq = last_applied_pll_freq;
                                     eprintln!("[nano3s] tuning: SET_MODE pll_freq={freq:?} (via dashboard/API)");
                                 }
                             }
@@ -2702,10 +2972,10 @@ fn run_worker(
                             // Now derived from level_to_freq_voltage_limit
                             // itself at AUTOTUNE_LEVEL_MAX, so this ceiling
                             // always matches that function's own real
-                            // per-field clamps (440MHz base / 500MHz
-                            // domain3) instead of duplicating a stale
-                            // constant that can silently drift out of sync
-                            // with it.
+                            // per-field clamps (480MHz base / 540MHz
+                            // domain3 = factory HIGH) instead of duplicating
+                            // a stale constant that can silently drift out
+                            // of sync with it.
                             let (autotune_max_freq, _, _) =
                                 level_to_freq_voltage_limit(AUTOTUNE_LEVEL_MAX);
                             temp_throttle_base_freq = autotune_max_freq;
@@ -2806,9 +3076,22 @@ fn run_worker(
                     );
                 }
                 Some(ctx) => {
-                    let (share, _local_verify_passed) =
-                        verify_and_build_share(ctx, nonce.nonce2, nonce.nonce, nonce.mid_id);
+                    let (share, local_verify_passed) =
+                        verify_and_build_share(ctx, nonce.nonce2, nonce.nonce, nonce.mid_id, nonce.ntime);
                     shares_found += 1;
+                    // Local-verify pass/fail counters: a persistently low
+                    // pass rate means header reconstruction is still wrong
+                    // (ntime/vmask/target); ~100% means only genuine silicon
+                    // HW errors remain. Logged every 256 nonces.
+                    let passes = VERIFY_PASS.fetch_add(local_verify_passed as u64, Ordering::Relaxed)
+                        + local_verify_passed as u64;
+                    let total = VERIFY_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+                    if total % 256 == 0 {
+                        eprintln!(
+                            "[nano3s] local-verify {}/{} ({:.1}%) pass (pool-target hash check)",
+                            passes, total, 100.0 * passes as f64 / total as f64
+                        );
+                    }
                     let _ = ctx.share_tx.blocking_send(share);
                 }
             }
@@ -2818,7 +3101,7 @@ fn run_worker(
         let mut st = Nano3sStatus::default();
         if unsafe { nano3s_ipc_get_status(&mut st as *mut _) } == 1 {
             let mut s = status.lock().unwrap();
-            s.hashrate = HashRate::from_gigahashes(st.ghsmm as f64);
+            s.hashrate = HashRate::from_gigahashes((if st.ghsspd > 0 { st.ghsspd } else { st.ghsmm }) as f64);
             s.temperature_c = if st.temp_avg > 0.0 { Some(st.temp_avg) } else { None };
             s.is_active = current_task.is_some() && st.paused == 0;
             drop(s);
@@ -2828,7 +3111,7 @@ fn run_worker(
             // StatusUpdate event, so it can prefer this over its
             // shares-based statistical estimator.
             let _ = event_tx.try_send(HashThreadEvent::StatusUpdate(HashThreadStatus {
-                hashrate: HashRate::from_gigahashes(st.ghsmm as f64),
+                hashrate: HashRate::from_gigahashes((if st.ghsspd > 0 { st.ghsspd } else { st.ghsmm }) as f64),
                 temperature_c: if st.temp_avg > 0.0 { Some(st.temp_avg) } else { None },
                 is_active: current_task.is_some() && st.paused == 0,
                 ..Default::default()
@@ -2849,7 +3132,15 @@ fn run_worker(
             // trip, never loosens it.
             let pd_ceiling_w = psu_override_max_w
                 .unwrap_or_else(|| detect_pd_ceiling_w(last_bus_v));
-            let effective_safety_w = POWER_TARGET_SAFETY_W.min(pd_ceiling_w - PD_CEILING_MARGIN_W);
+            // Avalon Q: core rail is a ~1600W MAINS PSU (i2c-2 @0x2c), not a
+            // USB-PD contract. The inherited nano3s PD ceiling
+            // (detect_pd_ceiling_w -> ~97-140W at 24V) is meaningless here and
+            // made the PSU-freq-ceiling autotune ratchet the chain frequency to
+            // the floor (210->170MHz, hashrate 27->17 TH/s and falling). Use the
+            // Q's real ceiling: 1900W, just under the 1971W PSU hardware overload
+            // -- so autotune never trips at full hash (~1610W) but still backs off
+            // before the PSU hard-faults. (pd_ceiling_w kept for the log below.)
+            let effective_safety_w = 1900.0_f64;
             if pd_ceiling_w.is_finite()
                 && last_pd_ceiling_logged_w != Some(pd_ceiling_w)
                 && pd_ceiling_w - PD_CEILING_MARGIN_W < POWER_TARGET_SAFETY_W
@@ -3038,32 +3329,76 @@ fn run_worker(
             // always override its search direction.
             let mut autotune_candidate: Option<[u32; 4]> = None;
             if let Some(target_ths) = autotune_hashrate_target_ths {
-                let (_, _, limit_c) = level_to_freq_voltage_limit(autotune_level);
                 let temp_max = st.temp_max as f64;
+                let spd_dh = st.spd_dh as f64;
                 let now = std::time::Instant::now();
 
-                let forced_down = if now < next_autotune_forced_check {
-                    false
-                } else if power_w > effective_safety_w {
+                // (1) Hard power ceiling: frequency-down is the only correct
+                // lever here (undervolting can't safely shed a genuine
+                // over-power condition). Slow 15s cadence.
+                let mut thermal_acted = false;
+                if now >= next_autotune_forced_check && power_w > effective_safety_w {
                     autotune_level = (autotune_level - AUTOTUNE_LEVEL_STEP).max(0.0);
                     autotune_log(format!(
                         "[nano3s] autotune: power={power_w:.1}W exceeds {effective_safety_w:.1}W ceiling -- level -> {autotune_level:.2}"
                     ));
-                    true
-                } else if temp_max > 0.0 && temp_max >= limit_c {
-                    autotune_level = (autotune_level - AUTOTUNE_LEVEL_STEP).max(0.0);
-                    autotune_log(format!(
-                        "[nano3s] autotune: temp_max={temp_max:.1}C exceeds this level's {limit_c:.1}C limit -- level -> {autotune_level:.2}"
-                    ));
-                    true
-                } else {
-                    false
-                };
-
-                if forced_down {
-                    next_autotune_check = now + AUTOTUNE_CHECK_INTERVAL;
                     next_autotune_forced_check = now + AUTOTUNE_FORCED_STEP_COOLDOWN;
                     persist_autotune_level(autotune_level);
+                    thermal_acted = true;
+                }
+
+                // (2) Thermal governor (fast 5s cadence). Fans are assumed
+                // already maxed, so the FIRST lever is to undervolt the DC-DC
+                // setpoint at the current frequency; frequency is dropped only
+                // when the trim is spent or the chain destabilises under it.
+                // See the AUTOTUNE_THERMAL_* doc comments.
+                if now >= next_autotune_thermal_check && temp_max > 0.0 {
+                    if temp_max >= AUTOTUNE_THERMAL_SOFT_C {
+                        if autotune_volt_trim_mv > 0 && spd_dh >= AUTOTUNE_THERMAL_SPD_DH_UNSTABLE {
+                            // Undervolt destabilised the chain -- restore the
+                            // setpoint and shed heat the blunt way instead.
+                            autotune_volt_trim_mv = 0;
+                            autotune_level = (autotune_level - AUTOTUNE_LEVEL_STEP).max(0.0);
+                            autotune_log(format!(
+                                "[nano3s] autotune thermal: Tmax={temp_max:.1}C, spd_dh={spd_dh:.2}% unstable under undervolt -- restore setpoint, level -> {autotune_level:.2}"
+                            ));
+                            persist_autotune_level(autotune_level);
+                            thermal_acted = true;
+                        } else if temp_max >= AUTOTUNE_THERMAL_HARD_C
+                            || autotune_volt_trim_mv >= AUTOTUNE_VOLT_TRIM_MAX_MV
+                        {
+                            // Setpoint trim spent (or hard band) -> drop frequency.
+                            autotune_level = (autotune_level - AUTOTUNE_LEVEL_STEP).max(0.0);
+                            autotune_log(format!(
+                                "[nano3s] autotune thermal: Tmax={temp_max:.1}C >= {AUTOTUNE_THERMAL_HARD_C:.0}C (undervolt {autotune_volt_trim_mv}mV spent) -- level -> {autotune_level:.2}"
+                            ));
+                            persist_autotune_level(autotune_level);
+                            thermal_acted = true;
+                        } else {
+                            // First lever: undervolt the setpoint, hold freq.
+                            autotune_volt_trim_mv = (autotune_volt_trim_mv
+                                + AUTOTUNE_VOLT_TRIM_STEP_MV)
+                                .min(AUTOTUNE_VOLT_TRIM_MAX_MV);
+                            autotune_log(format!(
+                                "[nano3s] autotune thermal: Tmax={temp_max:.1}C >= {AUTOTUNE_THERMAL_SOFT_C:.0}C -- undervolt setpoint by {autotune_volt_trim_mv}mV at held freq (rail stays ~24V, fans maxed)"
+                            ));
+                            thermal_acted = true;
+                        }
+                    } else if temp_max <= AUTOTUNE_THERMAL_RECOVER_C && autotune_volt_trim_mv > 0 {
+                        // Cooled off -- give the setpoint back a step before
+                        // the search resumes climbing.
+                        autotune_volt_trim_mv =
+                            (autotune_volt_trim_mv - AUTOTUNE_VOLT_TRIM_STEP_MV).max(0);
+                        autotune_log(format!(
+                            "[nano3s] autotune thermal: Tmax={temp_max:.1}C recovered -- restore setpoint, undervolt now {autotune_volt_trim_mv}mV"
+                        ));
+                        thermal_acted = true;
+                    }
+                    next_autotune_thermal_check = now + AUTOTUNE_THERMAL_CHECK;
+                }
+
+                if thermal_acted {
+                    next_autotune_check = now + AUTOTUNE_CHECK_INTERVAL;
                 } else if now >= next_autotune_check {
                     let current_ths = st.ghsmm as f64 / 1000.0;
                     if current_ths < target_ths - AUTOTUNE_HASHRATE_DEADBAND_THS {
@@ -3089,7 +3424,22 @@ fn run_worker(
                     next_autotune_check = now + AUTOTUNE_CHECK_INTERVAL;
                 }
 
-                let (mut new_freq, new_volt, _) = level_to_freq_voltage_limit(autotune_level);
+                let (mut new_freq, nominal_volt, _) = if let Some(fc) = &factory_cali {
+                    // Factory-cali mode: hold the Q's binned operating point;
+                    // ignore the generic autotune anchors, use the binned V/F.
+                    (fc.freq, fc.volt_core_mv as u32, AUTOTUNE_TEMP_CEILING_C)
+                } else {
+                    level_to_freq_voltage_limit(autotune_level)
+                };
+                // Thermal governor's undervolt trim: subtract it from the
+                // level's calibrated setpoint at the current frequency. Never
+                // in factory-cali mode (that pins the binned point), and never
+                // below the DC-DC floor.
+                let new_volt = if factory_cali.is_some() {
+                    nominal_volt
+                } else {
+                    (nominal_volt as i32 - autotune_volt_trim_mv).max(POWER_TARGET_MIN_MV) as u32
+                };
                 // Clamp against psu_ceiling_freq directly rather than
                 // relying on the fold below to catch it via
                 // psu_candidate -- psu_candidate only fires (Some) when
@@ -3113,7 +3463,7 @@ fn run_worker(
                         }
                     } else {
                         pending_voltage_down = None;
-                        let rc = unsafe { nano3s_ipc_set_voltage_raw(new_mv) };
+                        let rc = apply_core_voltage(new_mv);
                         if rc != 0 {
                             autotune_log("[nano3s] autotune: nano3s_ipc_set_voltage_raw failed".to_string());
                         } else {
@@ -3161,7 +3511,7 @@ fn run_worker(
                 let settled = pll_settled_at_or_below(&st, &last_applied_pll_freq);
                 let timed_out = since.elapsed() >= VOLTAGE_DOWN_SETTLE_TIMEOUT;
                 if settled || timed_out {
-                    let rc = unsafe { nano3s_ipc_set_voltage_raw(mv) };
+                    let rc = apply_core_voltage(mv);
                     if rc != 0 {
                         eprintln!("[nano3s] deferred voltage decrease: nano3s_ipc_set_voltage_raw failed");
                     } else {
@@ -3181,7 +3531,7 @@ fn run_worker(
             telemetry_tx.send_modify(|t| {
                 t.threads = vec![ThreadTelemetry {
                     name: "chain".into(),
-                    hashrate: (st.ghsmm as u64).saturating_mul(1_000_000_000),
+                    hashrate: ((if st.ghsspd > 0 { st.ghsspd } else { st.ghsmm }) as u64).saturating_mul(1_000_000_000),
                     is_active: current_task.is_some() && st.paused == 0,
                 }];
                 t.temperatures = vec![
@@ -3202,7 +3552,21 @@ fn run_worker(
                 t.powers = vec![
                     PowerMeasurement {
                         name: "core".into(),
-                        voltage_v: Some(st.voltage_mv as f32 / 1000.0),
+                        // Avalon Q: per-chip core voltage cannot be set; the
+                        // controllable supply is the ~24V mains string rail.
+                        // Report the ACTUAL measured PSU rail voltage (i2c-2 @0x2c
+                        // reg 0x07 Vout, via read_power_estimate -> last_bus_v),
+                        // NOT the commanded setpoint mapping. The commanded value
+                        // (q_rail_10mv_for_core_mv(st.voltage_mv)) can diverge from
+                        // reality when the rail is driven elsewhere (e.g. the
+                        // launcher's post-enum rail-coupler), so show the real
+                        // measured volts. Falls back to the commanded mapping only
+                        // if the PSU read is unavailable (last_bus_v == 0).
+                        voltage_v: Some(if last_bus_v > 0.0 {
+                            last_bus_v as f32
+                        } else {
+                            q_rail_10mv_for_core_mv(st.voltage_mv as i32) as f32 / 100.0
+                        }),
                         current_a: if last_current_a > 0.0 {
                             Some(last_current_a as f32)
                         } else {
@@ -3215,9 +3579,8 @@ fn run_worker(
                         },
                     },
                     // Real USB-C PD input rail (INA226 bus voltage) --
-                    // distinct from "core" above, whose voltage_v is the
-                    // ASIC core rail (~3.5V) despite sharing the same
-                    // INA226 current/power reading. See
+                    // distinct from "core" above (the commanded string-rail
+                    // voltage ~24V); this is the measured PSU bus voltage. See
                     // pd_ceiling_w_for_voltage's doc comment for how this
                     // voltage is used to classify the PD contract.
                     PowerMeasurement {
@@ -3242,30 +3605,90 @@ fn run_worker(
             // dashboard's Info page (GET /nano3s-detail).
             let (shares_accepted, shares_rejected) =
                 crate::job_source::stratum_v1::share_accept_reject_counts();
-            let chips: Vec<Nano3sChipDetail> = (0..st.chip_count as usize)
-                .filter(|&i| i < NANO3S_STATUS_MAX_CHIPS)
-                .map(|i| {
-                    let c = &st.chips[i];
-                    Nano3sChipDetail {
-                        chip: i as u8,
-                        temp_c: c.temp_c,
-                        volt_mv: c.volt_mv,
-                        pll_cnt: c.pll_cnt,
-                        pll_freq: c.pll_freq,
-                        nonce_timeout: c.nonce_timeout,
-                        nonce_heartbeat: c.nonce_heartbeat,
-                        nonce_data: c.nonce_data,
-                        ghsspd: c.ghsspd,
-                        spd_dh: c.spd_dh,
+            // Persistent 160-entry detail table: scatter this cycle's rotating
+            // full-detail window (st.chips[0..chip_count] starting at
+            // st.chip_base) into it, then refresh EVERY chip's live hashrate
+            // from st.chip_ghs4 (GH/s/4). Snapshot all 160 for the dashboard.
+            let chips: Vec<AvalonQChipDetail> = {
+                let mut all = CHIP_DETAIL_ALL.lock().unwrap();
+                if all.len() != 160 {
+                    all.clear();
+                    all.resize(160, AvalonQChipDetail::default());
+                }
+                let base = st.chip_base as usize;
+                let win = (st.chip_count as usize).min(NANO3S_STATUS_MAX_CHIPS);
+                for i in 0..win {
+                    let idx = base + i;
+                    if idx >= all.len() {
+                        break;
                     }
-                })
-                .collect();
-            let detail = Nano3sDetail {
+                    let c = &st.chips[i];
+                    let d = &mut all[idx];
+                    d.temp_c = c.temp_c;
+                    d.volt_mv = c.volt_mv;
+                    d.pll_cnt = c.pll_cnt;
+                    d.pll_freq = c.pll_freq;
+                    d.nonce_timeout = c.nonce_timeout;
+                    d.nonce_heartbeat = c.nonce_heartbeat;
+                    d.nonce_data = c.nonce_data;
+                    d.spd_dh = c.spd_dh;
+                    d.ghsspd = c.ghsspd; // real per-chip SmartSpeed hashrate
+                }
+                // Task B: full 160-chip detail from the dedicated mujina_telem port.
+                // When present it supersedes the rolling window -- the whole table
+                // refreshes every cycle instead of over ~14 cycles.
+                {
+                    let mut telem = [Nano3sChipStatus::default(); 160];
+                    let tn = unsafe { nano3s_ipc_get_full_telem(telem.as_mut_ptr(), 160) };
+                    for idx in 0..(tn as usize).min(all.len()) {
+                        let c = &telem[idx];
+                        let d = &mut all[idx];
+                        d.temp_c = c.temp_c;
+                        d.volt_mv = c.volt_mv;
+                        d.pll_cnt = c.pll_cnt;
+                        d.pll_freq = c.pll_freq;
+                        d.nonce_timeout = c.nonce_timeout;
+                        d.nonce_heartbeat = c.nonce_heartbeat;
+                        d.nonce_data = c.nonce_data;
+                        d.spd_dh = c.spd_dh;
+                        d.ghsspd = c.ghsspd;
+                    }
+                }
+                for (idx, d) in all.iter_mut().enumerate() {
+                    d.chip = idx as u8;
+                    // chip_ghs4 (cheap all-160) as a fallback for chips the
+                    // rotating window has not reached yet, so they still show a rate.
+                    if d.ghsspd == 0.0 && st.chip_ghs4[idx] > 0 {
+                        d.ghsspd = (st.chip_ghs4[idx] as f32) * 4.0;
+                    }
+                }
+                all.clone()
+            };
+            // Derive chain hashrate + grid health from the per-chip table BEFORE
+            // `chips` is moved into the detail struct below.
+            let chain_ghsspd_ghs: u32 = chips.iter().map(|c| c.ghsspd).sum::<f32>() as u32;
+            // Fan controller signal: the TRUE max over all 160 chips. The rtos
+            // STATUS `temp_max` only covers the rotating ~12-chip window per cycle,
+            // so it bounces (~65-74C) and undershoots the real max (~76-82C) --
+            // feeding that to fanctl makes it react to whichever hot chip happens
+            // to rotate into view and overcool the rest. Publish the stable
+            // full-chain max for fanctl.sh to read instead.
+            {
+                let true_tmax = chips.iter().map(|c| c.temp_c).fold(0.0f32, f32::max);
+                if true_tmax > 0.0 {
+                    let _ = std::fs::write("/tmp/mujina_chip_tmax", format!("{true_tmax:.1}\n"));
+                }
+            }
+            let chip_health_vec: Vec<u8> =
+                chips.iter().map(|c| if c.ghsspd > 0.0 { 2u8 } else { 0u8 }).collect();
+            let detail = AvalonQDetail {
                 ipc_connected: ipc_ok,
                 paused: st.paused != 0,
                 asics_total: st.asics_total,
                 ghsmm: st.ghsmm,
-                ghsspd: st.ghsspd,
+                // Chain hashrate = sum of per-chip (the chain SmartSpeed read is
+                // 0 on the Q); fills in as the rotating window covers all 160.
+                ghsspd: chain_ghsspd_ghs,
                 spd_dh: st.spd_dh,
                 temp_avg: st.temp_avg,
                 temp_max: st.temp_max,
@@ -3277,6 +3700,8 @@ fn run_worker(
                 nonce_overflow: st.nonce_overflow,
                 regread_err: st.regread_err,
                 chips,
+                // Grid health derived from per-chip hashrate: 2=hashing, 0=idle/silent.
+                chip_health: chip_health_vec,
                 ina_bus_v: last_bus_v,
                 ina_current_a: last_current_a,
                 ina_power_w: last_power_w,
@@ -3287,7 +3712,7 @@ fn run_worker(
                 job_id: current_job_id,
                 best_share_diff: *BEST_SHARE_DIFF.lock().unwrap_or_else(|e| e.into_inner()),
             };
-            if let Ok(mut d) = NANO3S_DETAIL.lock() {
+            if let Ok(mut d) = Q_DETAIL.lock() {
                 *d = Some(detail);
             }
         }
@@ -3389,6 +3814,7 @@ mod vf_order_tests {
                 merkle_branches: vec![bitcoin::TxMerkleNode::all_zeros()],
                 ntime: 1700000000,
                 share_target: bitcoin::pow::Target::MAX,
+                chip_target: bitcoin::pow::Target::MAX,
                 share_tx: tx.clone(),
                 vmask_candidates: [0x20000000; 8],
             };
@@ -3408,7 +3834,7 @@ mod vf_order_tests {
                 "merkle root mismatch for en2_size={en2_size}"
             );
 
-            let (share, _passed) = verify_and_build_share(&ctx, nonce2, 0x99999999, 0);
+            let (share, _passed) = verify_and_build_share(&ctx, nonce2, 0x99999999, 0, 0);
             let share_en2 = share.extranonce2.expect("share must have extranonce2");
             assert_eq!(share_en2.size(), en2_size, "extranonce2 size mismatch");
             assert_eq!(Vec::<u8>::from(share_en2), exp_bytes, "serialized bytes mismatch");

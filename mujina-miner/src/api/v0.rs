@@ -16,11 +16,8 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use super::commands::SchedulerCommand;
 use super::server::SharedState;
-// Active board driver: the API/dashboard control routes work for whichever
-// board feature is compiled in (nano3s or avalon_q have identical signatures).
-#[cfg(feature = "nano3s")]
-use crate::board::nano3s as active_board;
-#[cfg(all(not(feature = "nano3s"), feature = "avalon_q"))]
+// Hardware control is available only on the Avalon Q device target.
+#[cfg(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux"))]
 use crate::board::avalon_q as active_board;
 use crate::api_client::types::{
     AutotuneHashrateRequest, AutotuneHashrateResponse, AutotuneLogLine, AutotuneLogResponse,
@@ -229,7 +226,7 @@ async fn patch_board_tuning(
     // 500 cap rejected that point outright, so the dashboard/API could not
     // command factory HIGH at all -- only the /tmp/mujina_control path could.
     if let Some(f) = req.pll_freq_mhz {
-        let in_range = f.iter().all(|&mhz| (100..=540).contains(&mhz));
+        let in_range = f.iter().all(|&mhz| (100..=620).contains(&mhz));
         let non_decreasing = f[0] <= f[1] && f[1] <= f[2] && f[2] <= f[3];
         if !in_range || !non_decreasing {
             return Err(StatusCode::BAD_REQUEST);
@@ -241,9 +238,10 @@ async fn patch_board_tuning(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    // Same range check as the dedicated power-target endpoint.
+    // Power-target range. The Avalon Q is a mains ~0.8-1.6 kW class miner, so
+    // its watt targets are far above the nano3s's ~130 W; accept up to 1700 W.
     if let Some(w) = req.power_target_w
-        && !(20.0..=137.0).contains(&w)
+        && !(20.0..=1700.0).contains(&w)
     {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -254,7 +252,7 @@ async fn patch_board_tuning(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    #[cfg(any(feature = "nano3s", feature = "avalon_q"))]
+    #[cfg(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux"))]
     {
         active_board::write_tuning_command(
             req.pll_freq_mhz,
@@ -265,7 +263,7 @@ async fn patch_board_tuning(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         Ok(StatusCode::OK)
     }
-    #[cfg(not(any(feature = "nano3s", feature = "avalon_q")))]
+    #[cfg(not(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux")))]
     {
         Err(StatusCode::NOT_IMPLEMENTED)
     }
@@ -311,13 +309,13 @@ async fn patch_board_power_target(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    #[cfg(any(feature = "nano3s", feature = "avalon_q"))]
+    #[cfg(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux"))]
     {
         active_board::write_power_target_command(req.target_w)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         Ok(StatusCode::OK)
     }
-    #[cfg(not(any(feature = "nano3s", feature = "avalon_q")))]
+    #[cfg(not(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux")))]
     {
         Err(StatusCode::NOT_IMPLEMENTED)
     }
@@ -371,13 +369,13 @@ async fn patch_board_temp_target(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    #[cfg(any(feature = "nano3s", feature = "avalon_q"))]
+    #[cfg(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux"))]
     {
         active_board::write_temp_target_command(req.target_c)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         Ok(StatusCode::OK)
     }
-    #[cfg(not(any(feature = "nano3s", feature = "avalon_q")))]
+    #[cfg(not(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux")))]
     {
         Err(StatusCode::NOT_IMPLEMENTED)
     }
@@ -414,7 +412,7 @@ async fn get_board_psu(
         return Err(StatusCode::NOT_FOUND);
     }
 
-    #[cfg(any(feature = "nano3s", feature = "avalon_q"))]
+    #[cfg(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux"))]
     {
         let (bus_v, attached, detected_ceiling_w, override_max_w, effective_ceiling_w) =
             active_board::read_psu_status();
@@ -426,7 +424,7 @@ async fn get_board_psu(
             effective_ceiling_w,
         }))
     }
-    #[cfg(not(any(feature = "nano3s", feature = "avalon_q")))]
+    #[cfg(not(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux")))]
     {
         Err(StatusCode::NOT_IMPLEMENTED)
     }
@@ -471,13 +469,13 @@ async fn patch_board_psu(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    #[cfg(any(feature = "nano3s", feature = "avalon_q"))]
+    #[cfg(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux"))]
     {
         active_board::write_psu_override_command(req.override_max_w)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         Ok(StatusCode::OK)
     }
-    #[cfg(not(any(feature = "nano3s", feature = "avalon_q")))]
+    #[cfg(not(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux")))]
     {
         Err(StatusCode::NOT_IMPLEMENTED)
     }
@@ -512,7 +510,7 @@ async fn get_board_autotune_hashrate(
         return Err(StatusCode::NOT_FOUND);
     }
 
-    #[cfg(any(feature = "nano3s", feature = "avalon_q"))]
+    #[cfg(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux"))]
     {
         let (enabled, target_ths, level, level_freq_mhz, level_voltage_mv) =
             active_board::read_autotune_hashrate_status();
@@ -524,7 +522,7 @@ async fn get_board_autotune_hashrate(
             level_voltage_mv,
         }))
     }
-    #[cfg(not(any(feature = "nano3s", feature = "avalon_q")))]
+    #[cfg(not(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux")))]
     {
         Err(StatusCode::NOT_IMPLEMENTED)
     }
@@ -560,7 +558,7 @@ async fn get_board_autotune_log(
         return Err(StatusCode::NOT_FOUND);
     }
 
-    #[cfg(any(feature = "nano3s", feature = "avalon_q"))]
+    #[cfg(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux"))]
     {
         let lines = active_board::get_autotune_log()
             .into_iter()
@@ -568,7 +566,7 @@ async fn get_board_autotune_log(
             .collect();
         Ok(Json(AutotuneLogResponse { lines }))
     }
-    #[cfg(not(any(feature = "nano3s", feature = "avalon_q")))]
+    #[cfg(not(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux")))]
     {
         Err(StatusCode::NOT_IMPLEMENTED)
     }
@@ -616,13 +614,13 @@ async fn patch_board_autotune_hashrate(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    #[cfg(any(feature = "nano3s", feature = "avalon_q"))]
+    #[cfg(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux"))]
     {
         active_board::write_autotune_hashrate_command(req.target_ths)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         Ok(StatusCode::OK)
     }
-    #[cfg(not(any(feature = "nano3s", feature = "avalon_q")))]
+    #[cfg(not(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux")))]
     {
         Err(StatusCode::NOT_IMPLEMENTED)
     }
@@ -671,7 +669,7 @@ async fn patch_board_fan(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    #[cfg(any(feature = "nano3s", feature = "avalon_q"))]
+    #[cfg(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux"))]
     {
         if req.mode.is_some() || req.manual_duty_percent.is_some() {
             // Always exactly 2 comma-separated fields (mode, duty);
@@ -699,7 +697,7 @@ async fn patch_board_fan(
         }
         Ok(StatusCode::OK)
     }
-    #[cfg(not(any(feature = "nano3s", feature = "avalon_q")))]
+    #[cfg(not(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux")))]
     {
         Err(StatusCode::NOT_IMPLEMENTED)
     }
@@ -734,7 +732,7 @@ async fn get_board_fan_curve(
         return Err(StatusCode::NOT_FOUND);
     }
 
-    #[cfg(any(feature = "nano3s", feature = "avalon_q"))]
+    #[cfg(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux"))]
     {
         let points = active_board::read_fan_curve()
             .into_iter()
@@ -742,7 +740,7 @@ async fn get_board_fan_curve(
             .collect();
         Ok(Json(FanCurveResponse { points }))
     }
-    #[cfg(not(any(feature = "nano3s", feature = "avalon_q")))]
+    #[cfg(not(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux")))]
     {
         Err(StatusCode::NOT_IMPLEMENTED)
     }
@@ -794,7 +792,7 @@ async fn patch_board_fan_curve(
         }
     }
 
-    #[cfg(any(feature = "nano3s", feature = "avalon_q"))]
+    #[cfg(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux"))]
     {
         let points: Vec<(f64, f64)> = req.points.iter().map(|p| (p.temp_c, p.duty_pct)).collect();
         active_board::write_fan_curve_command(&points)
@@ -803,7 +801,7 @@ async fn patch_board_fan_curve(
         sorted.sort_by(|a, b| a.temp_c.total_cmp(&b.temp_c));
         Ok(Json(FanCurveResponse { points: sorted }))
     }
-    #[cfg(not(any(feature = "nano3s", feature = "avalon_q")))]
+    #[cfg(not(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux")))]
     {
         Err(StatusCode::NOT_IMPLEMENTED)
     }
@@ -811,7 +809,7 @@ async fn patch_board_fan_curve(
 
 /// Pause or resume mining, no reboot required.
 ///
-/// Goes through `board::nano3s::write_pause_command()`, an
+/// Goes through `board::avalon_q::write_pause_command()`, an
 /// IPC-coordinated path distinct from the generic
 /// `PATCH /api/v0/miner {"paused": ...}` endpoint (which only sets a
 /// scheduler flag and does not reach hardware for this board). Pause
@@ -846,13 +844,13 @@ async fn patch_board_pause(
         return Err(StatusCode::NOT_FOUND);
     }
 
-    #[cfg(any(feature = "nano3s", feature = "avalon_q"))]
+    #[cfg(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux"))]
     {
         active_board::write_pause_command(req.paused)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         Ok(StatusCode::OK)
     }
-    #[cfg(not(any(feature = "nano3s", feature = "avalon_q")))]
+    #[cfg(not(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux")))]
     {
         Err(StatusCode::NOT_IMPLEMENTED)
     }
@@ -887,11 +885,11 @@ async fn get_board_led(
         return Err(StatusCode::NOT_FOUND);
     }
 
-    #[cfg(any(feature = "nano3s", feature = "avalon_q"))]
+    #[cfg(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux"))]
     {
         Ok(Json(active_board::get_led_state()))
     }
-    #[cfg(not(any(feature = "nano3s", feature = "avalon_q")))]
+    #[cfg(not(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux")))]
     {
         Err(StatusCode::NOT_IMPLEMENTED)
     }
@@ -933,13 +931,13 @@ async fn patch_board_led(
         return Err(StatusCode::NOT_FOUND);
     }
 
-    #[cfg(any(feature = "nano3s", feature = "avalon_q"))]
+    #[cfg(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux"))]
     {
         active_board::write_led_command(req.effect, req.color, req.brightness, req.speed)
             .map_err(|_| StatusCode::BAD_REQUEST)?;
         Ok(StatusCode::OK)
     }
-    #[cfg(not(any(feature = "nano3s", feature = "avalon_q")))]
+    #[cfg(not(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux")))]
     {
         Err(StatusCode::NOT_IMPLEMENTED)
     }

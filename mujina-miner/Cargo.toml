@@ -88,15 +88,10 @@ name = "volt_at_freq_probe"
 path = "src/bin/volt_at_freq_probe.rs"
 
 [features]
-default = []
+default = ["avalon_q"]
 skip-pty-tests = []  # Skip PTY-based serial tests that may hang in some environments
-# Avalon Nano3s board driver (A3197S chain over rtos_core.elf's IPCM
-# protocol). Off by default: build.rs links vendor/sdk_libs/libipcmsg.a,
-# a riscv64 static archive -- enabling this on a native (non-riscv64)
-# build would fail to link. Only pass --features nano3s when
-# cross-compiling for riscv64gc-unknown-linux-gnu for the actual device.
-nano3s = []
-avalon_q = []  # Avalon Q board driver (160x A3197S, mains PSU i2c-2)
+# Avalon Q driver; hardware/IPC code is compiled only for RISC-V Linux.
+avalon_q = []
 
 [build-dependencies]
 cc = "1"

@@ -94,7 +94,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/pool", routing::get(serve_pool_page))
         .route("/tuning", routing::get(serve_tuning_page))
         .route("/firmware", routing::get(serve_firmware_page))
-        .route("/nano3s-detail", routing::get(serve_nano3s_detail))
+        .route("/detail", routing::get(serve_detail))
         .route("/mujina-head-mark.svg", routing::get(serve_logo_svg))
         .route("/doom/launch", routing::post(launch_doom))
 }
@@ -157,33 +157,14 @@ async fn serve_firmware_page() -> impl IntoResponse {
 }
 
 /// Per-chip and chain-wide detail from the latest `IPC_MSG_STATUS`.
-/// `501` on builds without the `nano3s` feature; `503` if the feature is
-/// present but no STATUS has arrived yet.
-async fn serve_nano3s_detail() -> Result<Json<Value>, StatusCode> {
-    #[cfg(feature = "nano3s")]
-    {
-        crate::board::nano3s::get_detail_snapshot()
-            .map(|d| Json(detail_json_with_kind(d, "nano3s")))
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)
-    }
-    #[cfg(all(not(feature = "nano3s"), feature = "avalon_q"))]
-    {
-        crate::board::avalon_q::get_detail_snapshot()
-            .map(|d| Json(detail_json_with_kind(d, "avalon_q")))
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)
-    }
-    #[cfg(all(not(feature = "nano3s"), not(feature = "avalon_q")))]
-    {
-        Err(StatusCode::NOT_IMPLEMENTED)
-    }
+/// Returns `503` until a STATUS snapshot is available.
+async fn serve_detail() -> Result<Json<Value>, StatusCode> {
+    crate::board::avalon_q::get_detail_snapshot()
+        .map(|d| Json(detail_json_with_kind(d, "avalon_q")))
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)
 }
 
-/// Serialize a per-board detail snapshot and stamp it with `board_kind`
-/// so the shared Info page (`info.html`, used by both nano3s and
-/// Avalon Q) can pick the right labels/units -- e.g. which of
-/// `ghsmm`/`ghsspd` is the real measured headline, and whether the power
-/// rail is a USB-C PD input (nano3s) or the ~24 V PSU string rail (Q).
-#[cfg(any(feature = "nano3s", feature = "avalon_q"))]
+/// Keep the detail JSON contract and identify the Avalon Q rail/units.
 fn detail_json_with_kind<T: serde::Serialize>(d: T, kind: &str) -> Value {
     let mut v = serde_json::to_value(d).unwrap_or(Value::Null);
     if let Some(obj) = v.as_object_mut() {
@@ -323,28 +304,9 @@ fn board_json(b: &BoardTelemetry, series: Vec<f64>) -> Value {
         .and_then(|t| t.temperature)
         .map(|t| t.as_degrees_c() as f64);
 
-    // Per-chip fields, commanded PLL frequency, and the USB-C PD input rail
-    // don't exist on the generic BoardTelemetry -- pulled from the
-    // nano3s-specific detail snapshot instead. nano3s also has no discrete
-    // VR temperature sensor, so that card slot is repurposed for
-    // SmartSpeed fail rate, a real, currently-unsurfaced per-chain health
-    // metric, rather than showing a permanent "--". Other board types
-    // simply get empty/null here, same as before.
-    // Per-chip detail + chain-wide extras from the board-specific detail
-    // snapshot. nano3s and Avalon Q expose parallel `Nano3sDetail`/
-    // `Nano3sChipDetail` structs (identical field names), so the two
-    // branches build the same JSON shape. Per-chip `ndata`/`nhb`/`ntmo`
-    // are the SmartSpeed nonce data-frame / heartbeat / timeout counters
-    // the user wants to see per ASIC. `ghsmm`/`ghsspd` differ in meaning
-    // by board: on nano3s `ghsspd` is the real measured rate and `ghsmm`
-    // the nameplate; on the Q the chain SmartSpeed read is 0 so `ghsmm`
-    // is the real headline and `ghsspd` the per-chip sum (see board_kind).
-    #[cfg(feature = "nano3s")]
-    let detail_opt = crate::board::nano3s::get_detail_snapshot();
-    #[cfg(all(not(feature = "nano3s"), feature = "avalon_q"))]
+    // Per-chip counters, PLL and rail readings come from the Q IPC snapshot.
     let detail_opt = crate::board::avalon_q::get_detail_snapshot();
 
-    #[cfg(any(feature = "nano3s", feature = "avalon_q"))]
     let (chips, fail_rate_pct, freq_mhz, input_v, best_share_diff, asic_max_c, ghsmm_ghs, ghsspd_ghs, asics_total) =
         match detail_opt {
             Some(detail) => {
@@ -375,26 +337,7 @@ fn board_json(b: &BoardTelemetry, series: Vec<f64>) -> Value {
             }
             None => (Vec::new(), None, None, None, None, None, None, None, None),
         };
-    #[cfg(all(not(feature = "nano3s"), not(feature = "avalon_q")))]
-    #[allow(clippy::type_complexity)]
-    let (chips, fail_rate_pct, freq_mhz, input_v, best_share_diff, asic_max_c, ghsmm_ghs, ghsspd_ghs, asics_total): (
-        Vec<Value>,
-        Option<f64>,
-        Option<f64>,
-        Option<f64>,
-        Option<f64>,
-        Option<f64>,
-        Option<f64>,
-        Option<f64>,
-        Option<u32>,
-    ) = (Vec::new(), None, None, None, None, None, None, None, None);
-
-    #[cfg(feature = "nano3s")]
-    let board_kind = "nano3s";
-    #[cfg(all(not(feature = "nano3s"), feature = "avalon_q"))]
     let board_kind = "avalon_q";
-    #[cfg(all(not(feature = "nano3s"), not(feature = "avalon_q")))]
-    let board_kind = "generic";
 
     json!({
         "board_name": b.name,

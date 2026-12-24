@@ -24,6 +24,7 @@ struct Nano3sNonce {
     mid_id: u8,
 }
 
+#[cfg(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux"))]
 #[link(name = "nano3s_ipc_shim", kind = "static")]
 #[link(name = "ipcmsg", kind = "static")]
 unsafe extern "C" {
@@ -88,6 +89,7 @@ const SWEEP_COARSE: &[(u32, u32, &str)] = &[
 
 const POLL_SECS: u64 = 30;
 
+#[cfg(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux"))]
 fn main() {
     let rc = unsafe { nano3s_ipc_open() };
     if rc != 0 {
@@ -180,4 +182,10 @@ fn main() {
 
     unsafe { nano3s_ipc_close() };
     eprintln!("[probe] done, closed");
+}
+
+#[cfg(not(all(feature = "avalon_q", target_arch = "riscv64", target_os = "linux")))]
+fn main() {
+    eprintln!("This hardware probe requires Avalon Q firmware on RISC-V Linux.");
+    std::process::exit(1);
 }
