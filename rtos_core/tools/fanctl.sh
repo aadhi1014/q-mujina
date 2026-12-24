@@ -14,10 +14,10 @@ LOG=/data/fanctl.log; : > "$LOG"
 BUS=3; ADDR=0x10
 TARGET=95              # chip (temp_max) setpoint, degC -- within the 75-83 working band
 MIN=50; MAX=100        # MIN floor 50% (~1600rpm): idle fans clearly audible + cooling margin
-KP=4; KI=1; DSCALE=10  # velocity-PI gains (math in deci-degC)
-SLEW_UP=3; SLEW_DN=1   # max duty %/tick: ease in a touch faster than it eases out
-EMA_DEN=6              # temp smoothing: ts += (t-ts)/EMA_DEN  (higher = smoother)
-HARD_C=100; RESUME_C=96 # emergency: slam MAX before the 90C guard drops voltage
+KP=6; KI=1; DSCALE=10  # velocity-PI gains (math in deci-degC); higher KP = react harder to the trend
+SLEW_UP=12; SLEW_DN=1  # max duty %/tick: ramp UP fast (protect chips), ease DOWN slow (no overcool/hunt)
+EMA_UP=2; EMA_DN=6     # ASYMMETRIC smoothing: track RISING temp fast (den 2), FALLING slow (den 6)
+HARD_C=98; RESUME_C=93  # emergency: slam MAX by 98C so a transient never overshoots to ~102
 TICK=4
 STATUS=/sharefs/ipc6.log
 HEARTBEAT=/tmp/mujina_chip_tmax  # minerd rewrites this every mining cycle = liveness beat
@@ -61,8 +61,12 @@ while true; do
     ft=$(cat /tmp/mujina_fan_target 2>/dev/null)
     case "$ft" in ''|*[!0-9]*) : ;; *) [ "$ft" -ne "$TARGET" ] && { TARGET=$ft; T10=$((TARGET*10)); say "target->${TARGET}C"; } ;; esac
   fi
-  # heavy EMA smoothing in deci-degC -> ignores single-sample spikes
-  if [ "$ts10" -eq 0 ]; then ts10=$((t*10)); else ts10=$(( ts10 + (t*10 - ts10) / EMA_DEN )); fi
+  # ASYMMETRIC smoothing in deci-degC: track a RISING temp fast (den EMA_UP=2)
+  # so the fan reacts early to heat, but smooth a FALLING temp slowly (den
+  # EMA_DN=6) so it does not hunt or overcool once the chips settle.
+  if [ "$ts10" -eq 0 ]; then ts10=$((t*10));
+  elif [ $((t*10)) -gt "$ts10" ]; then ts10=$(( ts10 + (t*10 - ts10) / EMA_UP ));
+  else ts10=$(( ts10 + (t*10 - ts10) / EMA_DN )); fi
   # emergency hard override (safety beats smoothness)
   [ "$t" -ge "$HARD_C" ] && emerg=1
   [ "$t" -lt "$RESUME_C" ] && emerg=0

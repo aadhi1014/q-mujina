@@ -56,10 +56,11 @@ i2cset -y 2 0x2c 0x02 0x01 2>/dev/null         # rail ON
 echo "rail ON @ VOL_ENUM 2149 after 5s POR cycle: onoff=$(i2cget -y 2 0x2c 0x02 2>/dev/null) vout=$(i2cget -y 2 0x2c 0x07 w 2>/dev/null)"; sleep 3
 for r in 0x11 0x12 0x13; do i2cset -y 3 0x10 $r 0x64 2>/dev/null; done
 
-# 6) pool creds
-URL=$(sed -n 's/.*"url"[ :]*"\(stratum[^"]*\)".*/\1/p' /data/userconfig/cgminer.conf 2>/dev/null | head -1)
-USR=$(grep -A3 '"pool0"' /data/userconfig/cgminer.conf 2>/dev/null | sed -n 's/.*"user"[ :]*"\([^"]*\)".*/\1/p' | head -1)
-PSW=$(grep -A3 '"pool0"' /data/userconfig/cgminer.conf 2>/dev/null | sed -n 's/.*"pass"[ :]*"\([^"]*\)".*/\1/p' | head -1)
+# 6) pool creds -- read mujina's own pool.conf (stock cgminer.conf is removed).
+#    minerd also reads /data/userconfig/pool.conf directly; this env is a fallback.
+URL=$(sed -n 's/^url=\(.*\)/\1/p'  /data/userconfig/pool.conf 2>/dev/null | head -1)
+USR=$(sed -n 's/^user=\(.*\)/\1/p' /data/userconfig/pool.conf 2>/dev/null | head -1)
+PSW=$(sed -n 's/^pass=\(.*\)/\1/p' /data/userconfig/pool.conf 2>/dev/null | head -1)
 export MUJINA_AVALON_Q_ENABLE=1 MUJINA_AVALON_Q_MODE=0 MUJINA_USB_DISABLE=1 MUJINA_LOG=debug,tower_http=warn,hyper=warn,h2=warn MUJINA_API_LISTEN=0.0.0.0:7785
 export MUJINA_POOL_URL="$URL" MUJINA_POOL_USER="$USR" MUJINA_POOL_PASS="$PSW"
 echo "pool url=$URL user=<redacted>"
