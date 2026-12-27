@@ -37,6 +37,8 @@ echo "watchdog DISABLED and held by pid $WDPID:"; cat "$WDLOG"
 i2cset -y 3 0x10 0x15 0xa8 0x61 0xc9 i 2>/dev/null
 for r in 0x11 0x12 0x13; do i2cset -y 3 0x10 $r 0x64 2>/dev/null; done
 [ -x /data/fanctl.sh ] && sh /data/fanctl.sh >>/data/fanctl.boot 2>&1 &
+# OLED (SPI SSD1306) + WS2812 status-LED live updater
+[ -x /data/oled_stats.sh ] && setsid sh /data/oled_stats.sh </dev/null >/data/oled_stats.out 2>&1 &
 
 # 5) STOCK-STYLE ~5s FULL RAIL POWER-CYCLE for a clean chip power-on-reset before enum.
 #    User confirmed on HW (2026-12-14): stock does ONE deliberate ~5s rail OFF->ON right
@@ -49,14 +51,26 @@ for r in 0x11 0x12 0x13; do i2cset -y 3 0x10 $r 0x64 2>/dev/null; done
 #    VOL_ENUM until the step-6b coupler drives 24.4V after "chain CLEAN", so the POR is
 #    preserved through the ~minute until rtos enumerates).
 echo "rail before: onoff=$(i2cget -y 2 0x2c 0x02 2>/dev/null) vout=$(i2cget -y 2 0x2c 0x07 w 2>/dev/null)"
-i2cset -y 2 0x2c 0x02 0x00 2>/dev/null        # rail OFF
-echo "rail OFF; holding 5s for a clean chip power-on-reset (stock-style)..."; sleep 5
-i2cset -y 2 0x2c 0x12 0x0865 w 2>/dev/null    # set VOL_ENUM 21.49V while bringing rail back
-i2cset -y 2 0x2c 0x02 0x01 2>/dev/null         # rail ON
-echo "rail ON @ VOL_ENUM 2149 after 5s POR cycle: onoff=$(i2cget -y 2 0x2c 0x02 2>/dev/null) vout=$(i2cget -y 2 0x2c 0x07 w 2>/dev/null)"; sleep 3
+# STOCK-REPLICA ENUM RAIL SEQUENCE (i2c-sniffed from stock firmware 2026-12-23):
+#   stock pre-stages the setpoint to VOL_ENUM 25.00V (0x09c4) WHILE OFF, drains the
+#   rail to ~0, then does TWO power-on cycles at 25.00V (on -> drain -> on) before
+#   enumerating, and only AFTER enum drops to its operating rail. This replaces the
+#   old single-POR @ 21.49V (mujina used to enum LOW then raise; stock enums HIGH
+#   then lowers). step 6b still drops to RAIL_OP (operating V) after "chain CLEAN".
+VOL_ENUM=0x09c4   # 2500 = 25.00V, stock's sniffed enum voltage
+i2cset -y 2 0x2c 0x02 0x00 2>/dev/null          # rail OFF
+sleep 2
+i2cset -y 2 0x2c 0x12 $VOL_ENUM w 2>/dev/null   # pre-stage 25.00V setpoint while OFF (stock does this)
+echo "rail OFF @ staged VOL_ENUM 2500; draining 4s..."; sleep 4
+i2cset -y 2 0x2c 0x02 0x01 2>/dev/null          # POR cycle 1: ON -> 25.00V
+echo "POR1 ON: vout=$(i2cget -y 2 0x2c 0x07 w 2>/dev/null)"; sleep 2
+i2cset -y 2 0x2c 0x02 0x00 2>/dev/null          # OFF (drain between cycles, stock-style)
+echo "POR1 OFF; draining 3s..."; sleep 3
+i2cset -y 2 0x2c 0x02 0x01 2>/dev/null          # POR cycle 2: ON -> 25.00V (enum rail, held through enum)
+echo "POR2 ON @ VOL_ENUM 2500: onoff=$(i2cget -y 2 0x2c 0x02 2>/dev/null) vout=$(i2cget -y 2 0x2c 0x07 w 2>/dev/null)"; sleep 3
 for r in 0x11 0x12 0x13; do i2cset -y 3 0x10 $r 0x64 2>/dev/null; done
 
-# 6) pool creds -- read mujina's own pool.conf (stock cgminer.conf is removed).
+# 6) pool creds -- read mujina's own pool.conf (stock cgminer.conf removed).
 #    minerd also reads /data/userconfig/pool.conf directly; this env is a fallback.
 URL=$(sed -n 's/^url=\(.*\)/\1/p'  /data/userconfig/pool.conf 2>/dev/null | head -1)
 USR=$(sed -n 's/^user=\(.*\)/\1/p' /data/userconfig/pool.conf 2>/dev/null | head -1)
@@ -74,7 +88,7 @@ echo "pool url=$URL user=<redacted>"
 #     window (phase=ramp lasts ~20s before CORE_RST). Started BEFORE enum so it is armed;
 #     it only forces 24.4V AFTER "chain CLEAN" (never during enum, so it can't fight the
 #     VOL_ENUM rail-recycle retries).
-RAIL_OP=0x091b   # 2331 = 23.31V operating (stock Standard rail). Verified 0 HW err + ~52TH/s at base PLL [267,287,307,327], cooler than 24.4V. Stock map: Eco=0x0908/23.12V, Standard=0x091b/23.31V, Full=0x096d/24.13V. q_mode.sh adjusts per mode.
+RAIL_OP=0x0969   # 2331 = 23.31V operating (stock Standard rail). Verified 0 HW err + ~52TH/s at base PLL [267,287,307,327], cooler than 24.4V. Stock map: Eco=0x0908/23.12V, Standard=0x091b/23.31V, Full=0x096d/24.13V. q_mode.sh adjusts per mode.
 (
   # wait up to 90s for the first clean enum
   n=0; while [ $n -lt 90 ]; do
