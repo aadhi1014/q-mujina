@@ -3002,31 +3002,73 @@ static int stage6_bounded(struct stage6_ctx **out)
 		fflush(ctx->fp);
 	}
 
-	/* One-shot eFuse dump (diagnostic): read each chip's eFuse and log it to
+	/* Per-chip eFuse dump (diagnostic): read each chip's eFuse and log it to
 	 * /sharefs/efuse.log so weak / low-bin chips can be identified. Runs once
-	 * here, after enum CLEAN + 4.8M baud and before mining config -- the chain
-	 * is idle and reads are reliable. eFuse regs (0x3400/0x3480) are separate
-	 * from PLL/core/job regs, so this does not perturb the mining setup. */
+	 * here, after enum CLEAN + 4.8M baud and before mining config. eFuse regs
+	 * (0x3400/0x3480) are separate from PLL/core/job regs, so this does not
+	 * perturb the mining setup.
+	 *
+	 * The 160-chip chain drops/zeros the eFuse readback frame intermittently
+	 * (a one-shot read left ~70/160 all-zero). So read ONE chip at a time with
+	 * wait-and-retry: re-issue select+sense+read until a non-zero response
+	 * comes back (or EFUSE_READ_TRIES is hit), with a short settle between
+	 * tries so the chain quiesces. All 16 words are logged (stock mm_miner's
+	 * core_bin = word[10] & 0xff, which the old 8-word dump never captured).
+	 * EFUSE_VOTE identical non-zero word[10] reads guard against a corrupt
+	 * frame poisoning the decoded bin. */
+#define EFUSE_READ_TRIES 10
+#define EFUSE_VOTE 2
 	{
 		FILE *ef = fopen("/sharefs/efuse.log", "w");
 		uint16_t ec;
+		unsigned ok_chips = 0;
 
 		for (ec = 0; ec < STAGE6_CHIP_COUNT; ec++) {
 			uint32_t ew[16];
+			int attempt = 0, got = 0, k;
+			uint32_t last_w10 = 0xffffffffu, vote = 0;
 
-			a3197s_select_chip(STAGE6_UART_CHANNEL, ec);
-			a3197s_efuse_read(STAGE6_UART_CHANNEL, ew);
+			for (attempt = 0; attempt < EFUSE_READ_TRIES; attempt++) {
+				for (k = 0; k < 16; k++)
+					ew[k] = 0;
+				a3197s_select_chip(STAGE6_UART_CHANNEL, ec);
+				a3197s_efuse_read(STAGE6_UART_CHANNEL, ew);
+				got = 0;
+				for (k = 0; k < 16; k++)
+					if (ew[k]) { got = 1; break; }
+				if (got) {
+					/* require EFUSE_VOTE consecutive matching word[10] */
+					if (ew[10] == last_w10)
+						vote++;
+					else
+						vote = 1;
+					last_w10 = ew[10];
+					if (vote >= EFUSE_VOTE)
+						break;
+				}
+				delay_ms(15);
+			}
+			if (got)
+				ok_chips++;
 			if (ef)
-				fprintf(ef, "EFUSE chip=%u %08x %08x %08x %08x %08x %08x %08x %08x\n",
-					ec, ew[0], ew[1], ew[2], ew[3], ew[4], ew[5], ew[6], ew[7]);
+				fprintf(ef, "EFUSE chip=%u tries=%d ok=%d core_bin=%u "
+					"%08x %08x %08x %08x %08x %08x %08x %08x "
+					"%08x %08x %08x %08x %08x %08x %08x %08x\n",
+					ec, (attempt < EFUSE_READ_TRIES ? attempt + 1 : EFUSE_READ_TRIES),
+					got, (unsigned)(ew[10] & 0xffu),
+					ew[0], ew[1], ew[2], ew[3], ew[4], ew[5], ew[6], ew[7],
+					ew[8], ew[9], ew[10], ew[11], ew[12], ew[13], ew[14], ew[15]);
+			delay_ms(5); /* inter-chip settle */
 		}
 		a3197s_select_chip(STAGE6_UART_CHANNEL, CHIP_ADDR_BROADCAST);
 		if (ef)
 			fclose(ef);
-		fprintf(ctx->fp, "stage6: eFuse dump written to /sharefs/efuse.log (%u chips)\n",
-			(unsigned)STAGE6_CHIP_COUNT);
+		fprintf(ctx->fp, "stage6: eFuse dump written to /sharefs/efuse.log (%u/%u non-zero)\n",
+			ok_chips, (unsigned)STAGE6_CHIP_COUNT);
 		fflush(ctx->fp);
 	}
+#undef EFUSE_READ_TRIES
+#undef EFUSE_VOTE
 
 	/* Switches from the 115200 baud used for enum/setup to
 	 * UART_HIGH_BAUD_RATE (4.8Mbaud host->chip / ~5.0Mbaud chip->host)
